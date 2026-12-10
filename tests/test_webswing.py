@@ -335,20 +335,30 @@ class TestKeySequence(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class FakeHotkeyBackend(ws.HotkeyBackend):
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, failed=None, registered=None):
         self.added = []
         self.removed = []
         self.fail = fail
+        self.failed = dict(failed or {})
+        self.registered = registered
+        self.started = False
+        self.stopped = False
 
     def add(self, key, callback):
         if self.fail:
             raise RuntimeError("hook refused")
         handle = (key, callback)
         self.added.append(handle)
-        return handle
+        return key
+
+    def start(self):
+        self.started = True
 
     def remove(self, handle):
         self.removed.append(handle)
+
+    def stop(self):
+        self.stopped = True
 
 
 class TestHotkeys(unittest.TestCase):
@@ -367,6 +377,7 @@ class TestHotkeys(unittest.TestCase):
         backend, listener, _ = self.make()
         self.assertTrue(listener.start())
         self.assertEqual([k for k, _ in backend.added], ["f7", "f8", "f9", "f10"])
+        self.assertTrue(backend.started)
 
     def test_each_key_calls_its_own_action(self):
         backend, listener, calls = self.make()
@@ -375,14 +386,30 @@ class TestHotkeys(unittest.TestCase):
             callback()
         self.assertEqual(calls, ["look", "preview", "pause", "quit"])
 
-    def test_stop_removes_hooks(self):
+    def test_stop_releases_everything(self):
         backend, listener, _ = self.make()
         listener.start()
         listener.stop()
         self.assertEqual(len(backend.removed), 4)
+        self.assertTrue(backend.stopped)
         self.assertFalse(listener.available)
 
-    def test_unavailable_backend_reports_instead_of_crashing(self):
+    def test_a_key_another_program_owns_is_reported_not_fatal(self):
+        backend = FakeHotkeyBackend(failed={"f8": "another program may own it"})
+        _, listener, _ = self.make(backend)
+        self.assertTrue(listener.start())
+        self.assertIn("f8", listener.failed)
+        self.assertIn("another program", listener.failed["f8"])
+
+    def test_no_key_registered_means_hotkeys_are_unavailable(self):
+        # e.g. another program owns all four: say so instead of pretending
+        backend = FakeHotkeyBackend(registered=[],
+                                    failed={"f8": "another program may own it"})
+        _, listener, _ = self.make(backend)
+        self.assertFalse(listener.start())
+        self.assertIn("f8", listener.failed)
+
+    def test_backend_that_raises_reports_instead_of_crashing(self):
         listener = ws.HotkeyListener(FakeHotkeyBackend(fail=True),
                                      lambda: None, lambda: None, lambda: None,
                                      lambda: None)
@@ -398,7 +425,7 @@ class TestHotkeys(unittest.TestCase):
         backend = FakeHotkeyBackend()
         listener = ws.HotkeyListener(backend, lambda: None, lambda: None, lambda: None)
         self.assertTrue(listener.start())
-        backend.added[0][1]()   # f7 with no callback must not raise
+        backend.added[0][1]()
 
 
 class TestFlags(unittest.TestCase):
@@ -843,21 +870,41 @@ class TestLookEnabling(unittest.TestCase):
 # the mouse hook stays trivial
 # ---------------------------------------------------------------------------
 
-class TestRealMouseNote(unittest.TestCase):
-    def test_first_move_is_recorded(self):
-        self.assertEqual(ws.note_real_move(0.0, 5.0, 0.5), 5.0)
+class TestCursorMove(unittest.TestCase):
+    """The pointer is watched by reading its position, never by hooking input."""
 
-    def test_moves_while_a_yield_is_pending_are_ignored(self):
-        self.assertEqual(ws.note_real_move(5.0, 5.2, 0.5), 5.0)
-        self.assertEqual(ws.note_real_move(5.0, 5.49, 0.5), 5.0)
+    def test_no_previous_sample(self):
+        self.assertFalse(ws.cursor_moved_by_other(None, (100, 100), (0, 0)))
 
-    def test_after_the_window_it_records_again(self):
-        self.assertEqual(ws.note_real_move(5.0, 5.6, 0.5), 5.6)
+    def test_our_own_move_is_not_his(self):
+        self.assertFalse(ws.cursor_moved_by_other((100, 100), (105, 100), (5, 0)))
+
+    def test_a_move_that_has_not_landed_yet_is_not_his(self):
+        self.assertFalse(ws.cursor_moved_by_other((100, 100), (100, 100), (5, 0)))
+
+    def test_his_move_on_top_of_ours_counts(self):
+        self.assertTrue(ws.cursor_moved_by_other((100, 100), (140, 100), (5, 0)))
+
+    def test_his_move_with_no_injection_counts(self):
+        self.assertTrue(ws.cursor_moved_by_other((100, 100), (110, 100), (0, 0)))
+
+    def test_one_pixel_of_jitter_is_ignored(self):
+        self.assertFalse(ws.cursor_moved_by_other((100, 100), (101, 100), (0, 0)))
+
+    def test_vertical_move_counts(self):
+        self.assertTrue(ws.cursor_moved_by_other((100, 100), (100, 60), (0, 0)))
 
 
-# ---------------------------------------------------------------------------
-# camera backend fallback
-# ---------------------------------------------------------------------------
+class TestCursorWatcher(unittest.TestCase):
+    def test_unavailable_platform_is_safe(self):
+        watcher = ws.CursorWatcher()
+        if sys.platform != "win32":
+            self.assertFalse(watcher.available)
+        self.assertFalse(watcher.poll())
+        watcher.note_injected(4, -3)
+        self.assertFalse(watcher.poll())
+        watcher.stop()
+
 
 class FakeCv2:
     CAP_DSHOW = 700
@@ -893,6 +940,56 @@ class TestQuitEvent(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # module surface
 # ---------------------------------------------------------------------------
+
+class TestHolderShutdown(unittest.TestCase):
+    def test_a_closed_holder_hands_out_nothing(self):
+        holder = ws.LandmarkerHolder("unused.task", 1)
+        holder._landmarker = object()
+        holder.close()
+        self.assertIsNone(holder.ensure())
+
+    def test_the_inference_loop_stops_when_the_model_is_gone(self):
+        class DeadHolder:
+            def ensure(self):
+                return None
+            def request(self, n):
+                pass
+        class Camera:
+            latest = ws.LatestFrame()
+        stop = threading.Event()
+        keys = ws.RecordingKeyBackend()
+        seq = ws.KeySequencer(keys); seq.start()
+        machine = ws.GestureStateMachine()
+        thread = threading.Thread(
+            target=ws.inference_loop,
+            args=(Camera(), DeadHolder(), machine, seq, ws.CameraLook(),
+                  ws.RecordingMouseBackend(), None, ws.SharedState(),
+                  ws.Flags(), stop),
+            kwargs={"require_focus": False})
+        thread.start()
+        thread.join(timeout=3.0)
+        stop.set(); seq.stop()
+        self.assertFalse(thread.is_alive(), "loop should exit when the model is gone")
+        self.assertEqual(machine.fire_count, 0)
+
+
+class TestArguments(unittest.TestCase):
+    def test_safe_mode_is_off_by_default(self):
+        args = ws.parse_args([])
+        self.assertFalse(args.safe)
+
+    def test_safe_mode_can_be_asked_for(self):
+        args = ws.parse_args(["--safe"])
+        self.assertTrue(args.safe)
+
+    def test_camera_and_flags_still_parse(self):
+        args = ws.parse_args(["--camera", "2", "--no-preview", "--debug",
+                              "--no-focus-check"])
+        self.assertEqual(args.camera, 2)
+        self.assertTrue(args.no_preview)
+        self.assertTrue(args.debug)
+        self.assertTrue(args.no_focus_check)
+
 
 class TestModuleSurface(unittest.TestCase):
     def test_imports_without_camera_libraries(self):

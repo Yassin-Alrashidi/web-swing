@@ -588,34 +588,144 @@ def game_is_focused(keywords=GAME_WINDOW_KEYWORDS) -> bool:
 # ---------------------------------------------------------------------------
 
 class HotkeyBackend:
-    """Interface over a system-wide key listener."""
+    """Interface over a system-wide hotkey source."""
+
+    failed = {}
 
     def add(self, key: str, callback) -> object:
         raise NotImplementedError
 
+    def start(self) -> None:
+        pass
+
     def remove(self, handle) -> None:
-        raise NotImplementedError
+        pass
+
+    def stop(self) -> None:
+        pass
 
 
-class KeyboardLibraryBackend(HotkeyBackend):
-    """The `keyboard` package: a low-level hook on its own thread, no window needed."""
+HOTKEY_VK = {f"f{n}": 0x6F + n for n in range(1, 13)}
+
+
+class WindowsHotkeyBackend(HotkeyBackend):
+    """RegisterHotKey plus a GetMessage loop on its own thread.
+
+    The OS owns the hotkey and posts WM_HOTKEY to the registering thread, so
+    there is no hook and no Python anywhere in the input path. The cost is zero
+    per keystroke, and the four keys are taken system-wide while the tool runs.
+    """
+
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    MOD_NOREPEAT = 0x4000   # holding the key down must not toggle over and over
 
     def __init__(self):
-        import keyboard  # imported late so the module loads without it
-        self._keyboard = keyboard
+        if sys.platform != "win32":
+            raise RuntimeError("hotkeys need Windows")
+        from ctypes import wintypes
 
-    def add(self, key: str, callback):
-        return self._keyboard.add_hotkey(key, callback, suppress=False)
+        class MSG(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("message", wintypes.UINT),
+                        ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+                        ("time", wintypes.DWORD), ("pt", wintypes.POINT)]
+
+        self._MSG = MSG
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._lock = threading.Lock()
+        self._bindings = []
+        self._ids = {}
+        self._next_id = 1
+        self._thread = None
+        self._thread_id = None
+        self._ready = threading.Event()
+        self.failed = {}
+        self.registered = []
+        self.error = None
+
+    def add(self, key: str, callback) -> object:
+        with self._lock:
+            self._bindings.append((key.lower(), callback))
+        return key.lower()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="hotkeys", daemon=True)
+        self._thread.start()
+        self._ready.wait(2.0)
+
+    def _register(self):
+        user32 = self._user32
+        with self._lock:
+            bindings = list(self._bindings)
+        for key, _callback in bindings:
+            if key in [k for _vid, k in self._ids.items()]:
+                continue
+            vk = HOTKEY_VK.get(key)
+            if vk is None:
+                self.failed[key] = "not a function key this tool knows"
+                continue
+            hotkey_id = self._next_id
+            self._next_id += 1
+            if user32.RegisterHotKey(None, hotkey_id, self.MOD_NOREPEAT, vk):
+                self._ids[hotkey_id] = key
+            else:
+                self.failed[key] = (f"another program may already own it "
+                                    f"(error {ctypes.get_last_error()})")
+        self.registered = list(self._ids.values())
+
+    def _run(self):
+        user32 = self._user32
+        try:
+            self._thread_id = self._kernel32.GetCurrentThreadId()
+            self._register()
+            self._ready.set()
+            message = self._MSG()
+            while True:
+                got = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if got in (0, -1):
+                    break
+                if message.message != self.WM_HOTKEY:
+                    continue
+                key = self._ids.get(int(message.wParam))
+                if not key:
+                    continue
+                with self._lock:
+                    bindings = list(self._bindings)
+                for bound_key, callback in bindings:
+                    if bound_key == key:
+                        try:
+                            callback()
+                        except Exception:
+                            pass
+                        break
+        except Exception as exc:
+            self.error = str(exc)
+            self._ready.set()
+        finally:
+            for hotkey_id in list(self._ids):
+                try:
+                    user32.UnregisterHotKey(None, hotkey_id)
+                except Exception:
+                    pass
+            self._ids.clear()
 
     def remove(self, handle) -> None:
-        try:
-            self._keyboard.remove_hotkey(handle)
-        except (KeyError, ValueError):
-            pass
+        # unregistering happens in one place, when the message loop ends
+        pass
+
+    def stop(self) -> None:
+        if self._user32 is not None and self._thread_id:
+            try:
+                self._user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
 
 
 class HotkeyListener:
-    """Binds F8/F9/F10 to callbacks. Reports rather than raises when unavailable."""
+    """Binds F7/F8/F9/F10 to callbacks. Reports rather than raises when unavailable."""
 
     def __init__(self, backend: HotkeyBackend | None,
                  on_toggle_preview, on_toggle_pause, on_quit,
@@ -629,6 +739,7 @@ class HotkeyListener:
         self.on_toggle_look = on_toggle_look or (lambda: None)
         self.keys = keys
         self.handles = []
+        self.failed = {}
         self.error = None
         self.available = False
 
@@ -640,13 +751,20 @@ class HotkeyListener:
                      self.on_toggle_pause, self.on_quit)
         try:
             for key, callback in zip(self.keys, callbacks):
-                self.handles.append(self.backend.add(key, callback))
+                handle = self.backend.add(key, callback)
+                if handle is not None:
+                    self.handles.append(handle)
+            self.backend.start()
         except Exception as exc:
             self.error = str(exc)
             self.stop()
             return False
-        self.available = True
-        return True
+        self.failed = dict(getattr(self.backend, "failed", {}) or {})
+        # a backend that knows which keys it really took reports that; otherwise
+        # binding is all we can check
+        registered = getattr(self.backend, "registered", None)
+        self.available = bool(self.handles) if registered is None else bool(registered)
+        return self.available
 
     def stop(self):
         for handle in self.handles:
@@ -655,6 +773,10 @@ class HotkeyListener:
             except Exception:
                 pass
         self.handles = []
+        try:
+            self.backend.stop()
+        except Exception:
+            pass
         self.available = False
 
 
@@ -849,127 +971,74 @@ class CameraLook:
         return dx, dy
 
 
-def note_real_move(last: float, now: float, window: float) -> float:
-    """Decide whether a real-mouse event should update the timestamp.
+CURSOR_TOLERANCE = 3
 
-    The hook sits in the system input path, so it must stay trivial: this
-    function is the whole decision, and it ignores every event while a
-    suspension is already pending.
+
+def cursor_moved_by_other(previous, current, injected,
+                          tolerance: int = CURSOR_TOLERANCE) -> bool:
+    """True when the pointer moved by more than the tool itself injected.
+
+    `injected` is the delta we sent between the two samples. If our own move has
+    not landed yet the residual is exactly minus our delta, which is why the
+    limit grows with the size of the injection instead of being a flat number.
     """
-    if now - last < window:
-        return last
-    return now
+    if previous is None or current is None:
+        return False
+    dx = current[0] - previous[0] - injected[0]
+    dy = current[1] - previous[1] - injected[1]
+    limit_x = max(tolerance, abs(injected[0]) + tolerance)
+    limit_y = max(tolerance, abs(injected[1]) + tolerance)
+    return abs(dx) > limit_x or abs(dy) > limit_y
 
 
-class RealMouseWatcher:
-    """Low-level mouse hook that records when the real mouse moved.
+class CursorWatcher:
+    """Notices the real mouse without a hook: one GetCursorPos per frame.
 
-    SendInput marks its own events LLMHF_INJECTED, so anything without that flag
-    came from his hand on the real mouse. The hook callback does exactly one
-    thing - write a monotonic timestamp onto a float - because a gaming mouse
-    fires hundreds of events a second on the system input thread. All the
-    bookkeeping happens on the inference thread, which reads the timestamp.
-    Events are always passed through: the hook never swallows input.
+    A WH_MOUSE_LL callback runs Python inside the system input path, and while
+    another thread holds the GIL the pointer stops moving - which is what
+    happened the first time this tool ran. Reading the cursor position costs
+    one cheap call per frame and cannot delay his input.
     """
 
-    WH_MOUSE_LL = 14
-    WM_MOUSEMOVE = 0x0200
-    WM_NCMOUSEMOVE = 0x00A0
-    WM_QUIT = 0x0012
-    LLMHF_INJECTED = 0x00000001
-
-    def __init__(self, window_s: float = LOOK_YIELD_MS / 1000.0):
-        self._window = float(window_s)
-        self.last_real_move = 0.0
+    def __init__(self, tolerance: int = CURSOR_TOLERANCE):
+        self.tolerance = int(tolerance)
         self.available = False
         self.error = None
-        self._thread = None
-        self._thread_id = None
+        self._last = None
+        self._injected = (0, 0)
         self._user32 = None
-        self._kernel32 = None
-        self._hook = None
-        self._proc = None
-        self._stop = threading.Event()
-
-    def start(self) -> bool:
-        if sys.platform != "win32":
+        self._point_type = None
+        if sys.platform == "win32":
+            try:
+                from ctypes import wintypes
+                self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+                self._point_type = wintypes.POINT
+                self.available = True
+            except Exception as exc:
+                self.error = str(exc)
+        else:
             self.error = "not windows"
+
+    def note_injected(self, dx: int, dy: int):
+        """Record what the tool just sent, so its own moves are not counted."""
+        self._injected = (int(dx), int(dy))
+
+    def poll(self) -> bool:
+        """True if the real mouse moved since the previous poll."""
+        if not self.available:
             return False
-        try:
-            from ctypes import wintypes
-
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            self._user32, self._kernel32 = user32, kernel32
-
-            class MSLLHOOKSTRUCT(ctypes.Structure):
-                _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
-                            ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
-
-            hook_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
-                                           wintypes.WPARAM, wintypes.LPARAM)
-            struct_type = MSLLHOOKSTRUCT
-            injected = self.LLMHF_INJECTED
-            moves = (self.WM_MOUSEMOVE, self.WM_NCMOUSEMOVE)
-            window = self._window
-            watcher = self
-            monotonic = time.monotonic
-
-            def hook_proc(code, wparam, lparam):
-                # nothing heavy may run here: this is the system input path
-                try:
-                    if code >= 0 and wparam in moves:
-                        info = ctypes.cast(lparam, ctypes.POINTER(struct_type)).contents
-                        if not (info.flags & injected):
-                            watcher.last_real_move = note_real_move(
-                                watcher.last_real_move, monotonic(), window)
-                except Exception:
-                    pass
-                return user32.CallNextHookEx(None, code, wparam, lparam)
-
-            self._proc = hook_type(hook_proc)
-            self._thread = threading.Thread(target=self._run, name="mouse-watch",
-                                            daemon=True)
-            self._thread.start()
-            for _ in range(200):
-                if self.available or self.error:
-                    break
-                time.sleep(0.01)
-            return self.available
-        except Exception as exc:
-            self.error = str(exc)
+        point = self._point_type()
+        if not self._user32.GetCursorPos(ctypes.byref(point)):
             return False
-
-    def _run(self):
-        user32, kernel32 = self._user32, self._kernel32
-        try:
-            self._thread_id = kernel32.GetCurrentThreadId()
-            self._hook = user32.SetWindowsHookExW(self.WH_MOUSE_LL, self._proc, None, 0)
-            if not self._hook:
-                self.error = f"SetWindowsHookEx failed ({ctypes.get_last_error()})"
-                return
-            self.available = True
-            msg = ctypes.create_string_buffer(64)
-            while not self._stop.is_set():
-                got = user32.GetMessageW(msg, None, 0, 0)
-                if got in (0, -1):
-                    break
-            user32.UnhookWindowsHookEx(self._hook)
-            self._hook = None
-            self.available = False
-        except Exception as exc:
-            self.error = str(exc)
+        current = (int(point.x), int(point.y))
+        moved = cursor_moved_by_other(self._last, current, self._injected,
+                                      self.tolerance)
+        self._last = current
+        self._injected = (0, 0)
+        return moved
 
     def stop(self):
-        self._stop.set()
-        if self._user32 is not None and self._thread_id:
-            try:
-                self._user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
-            except Exception:
-                pass
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
+        self._last = None
 
 
 class LandmarkerHolder:
@@ -985,14 +1054,17 @@ class LandmarkerHolder:
         self._num_hands = int(num_hands)
         self._pending = None
         self._landmarker = None
+        self._closed = False
 
     @property
     def num_hands(self) -> int:
         return self._num_hands
 
     def create(self):
-        self._landmarker = create_landmarker(self.model_path, self._num_hands)
-        return self._landmarker
+        with self._lock:
+            self._closed = False
+            self._landmarker = create_landmarker(self.model_path, self._num_hands)
+            return self._landmarker
 
     def request(self, num_hands: int):
         """Ask for a different hand count; the inference thread does the swap."""
@@ -1001,8 +1073,14 @@ class LandmarkerHolder:
                 self._pending = int(num_hands)
 
     def ensure(self):
-        """Inference thread only: apply a pending change before the next frame."""
+        """Inference thread only: apply a pending change before the next frame.
+
+        Returns None once the holder is closed, so the inference thread stops
+        instead of calling into a model that has been freed.
+        """
         with self._lock:
+            if self._closed:
+                return None
             pending = self._pending
             self._pending = None
         if pending is None:
@@ -1018,12 +1096,14 @@ class LandmarkerHolder:
         return self._landmarker
 
     def close(self):
-        if self._landmarker is not None:
+        with self._lock:
+            self._closed = True
+            landmarker, self._landmarker = self._landmarker, None
+        if landmarker is not None:
             try:
-                self._landmarker.close()
+                landmarker.close()
             except Exception:
                 pass
-            self._landmarker = None
 
 
 # ---------------------------------------------------------------------------
@@ -1289,7 +1369,7 @@ class SharedState:
 
 def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureStateMachine,
                    sequencer: KeySequencer, look: CameraLook, mouse_backend,
-                   watcher: RealMouseWatcher, shared: SharedState, flags: Flags,
+                   watcher, shared: SharedState, flags: Flags,
                    stop: threading.Event, require_focus=True,
                    keywords=GAME_WINDOW_KEYWORDS, debug=False,
                    infer_size=(INFER_WIDTH, INFER_HEIGHT),
@@ -1314,22 +1394,16 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
     focus_interval = max(0.0, FOCUS_CHECK_INTERVAL_MS / 1000.0)
     last_focus_check = -1e9
     focused = True
-    last_seen_move = watcher.last_real_move
 
     while not stop.is_set():
         landmarker = holder.ensure()
+        if landmarker is None:
+            break            # shutting down: the model is gone, do not touch it
         frame, seq, t_capture = camera.latest.wait_newer_than(last_seq, timeout=0.2)
         if frame is None or seq == last_seq:
             continue
         last_seq = seq
         now = time.monotonic()
-
-        # the hook only writes a timestamp; the bookkeeping happens here
-        move_stamp = watcher.last_real_move
-        if move_stamp != last_seen_move:
-            last_seen_move = move_stamp
-            if flags.look_enabled:
-                look.suspend(now)
 
         if flags.paused:
             if not was_paused:
@@ -1351,6 +1425,10 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         elif not look_on and look_was_on:
             look.disable()
             look_was_on = False
+
+        # one GetCursorPos per frame, no hook anywhere near his input
+        if look_on and watcher is not None and watcher.poll():
+            look.suspend(now)
 
         if require_focus:
             # re-read the window every frame while we are away, cache it while we are in
@@ -1435,6 +1513,8 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         if delta is not None and not mouse_failed:
             try:
                 mouse_backend.move(delta[0], delta[1])
+                if watcher is not None:
+                    watcher.note_injected(delta[0], delta[1])
             except Exception as exc:
                 mouse_failed = True
                 flags.set_look(False)
@@ -1631,6 +1711,8 @@ def parse_args(argv=None):
                    help="override the window title keyword")
     p.add_argument("--list-cameras", action="store_true", help="list working camera indexes")
     p.add_argument("--debug", action="store_true", help="print timing for every swing")
+    p.add_argument("--safe", action="store_true",
+                   help="swing only: no camera look, no pointer watching, no hooks")
     return p.parse_args(argv)
 
 
@@ -1655,7 +1737,7 @@ def main(argv=None) -> int:
         flags.set_preview(True)
     stop = threading.Event()
 
-    look_start = CAMERA_LOOK_ON_START
+    look_start = CAMERA_LOOK_ON_START and not args.safe
     try:
         model_path = ensure_model()
         holder = LandmarkerHolder(model_path, 2 if look_start else 1)
@@ -1679,12 +1761,14 @@ def main(argv=None) -> int:
         return 1
     camera.start()
 
-    # the real-mouse watcher: hand look stands down whenever he grabs the mouse
-    watcher = RealMouseWatcher()
-    if not watcher.start():
-        print(f"[webswing] could not watch the real mouse ({watcher.error}). Hand "
-              "look will not stand down while you use the mouse - use F7 to turn "
-              "it off when you want the mouse.", file=sys.stderr)
+    # no hook: the pointer is read once per frame, and only while hand look is on
+    watcher = None
+    if not args.safe:
+        watcher = CursorWatcher()
+        if not watcher.available:
+            print(f"[webswing] could not read the pointer ({watcher.error}). Hand look "
+                  "will not stand down while you use the mouse - use F7 to turn it "
+                  "off when you want the mouse.", file=sys.stderr)
 
     infer = threading.Thread(
         target=inference_loop,
@@ -1719,10 +1803,13 @@ def main(argv=None) -> int:
     try:
         def toggle_look():
             # hotkey thread: flip the switch and ask for the right model, nothing else
+            if args.safe:
+                print("[webswing] safe mode: camera look stays off.", flush=True)
+                return
             on = flags.toggle_look()
             holder.request(2 if on else 1)
 
-        hotkeys = HotkeyListener(KeyboardLibraryBackend(),
+        hotkeys = HotkeyListener(WindowsHotkeyBackend(),
                                  on_toggle_preview=flags.toggle_preview,
                                  on_toggle_pause=flags.toggle_pause,
                                  on_quit=flags.request_quit,
@@ -1734,13 +1821,19 @@ def main(argv=None) -> int:
                                  lambda: None)
     if not hotkeys.start():
         print(f"[webswing] hotkeys unavailable ({hotkeys.error}). "
-              "Install the 'keyboard' package to get F8/F9/F10.", file=sys.stderr)
+              "F7/F8/F9/F10 will not work.", file=sys.stderr)
         if flags.preview_visible:
             # without F8 he could not hide a window that stutters his game
             flags.set_preview(False)
             print("[webswing] starting with the preview hidden because F8 is not "
                   "available. Use --preview to show it anyway.", file=sys.stderr)
 
+    for key, why in sorted(hotkeys.failed.items()):
+        print(f"[webswing] could not take {key.upper()} ({why}) - that key still "
+              "works, the tool just will not see it.", file=sys.stderr)
+    if args.safe:
+        print("[webswing] safe mode: swing only. No hand camera look, no pointer "
+              "watching, no hooks of any kind.")
     print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
     print("[webswing] running.  F7 hand camera look   F8 preview on/off   "
           "F9 pause/resume   F10 quit")
@@ -1801,9 +1894,16 @@ def main(argv=None) -> int:
     finally:
         stop.set()
         hotkeys.stop()
-        watcher.stop()
+        if watcher is not None:
+            watcher.stop()
         sequencer.stop()
         camera.stop()
+        # let the inference thread finish the frame it is on before the model is
+        # freed: closing a landmarker mid-detect aborts the whole process
+        try:
+            infer.join(timeout=2.0)
+        except Exception:
+            pass
         holder.close()
         try:
             if visible_now:

@@ -28,7 +28,7 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-".venv\Scripts\python.exe" -c "import cv2, mediapipe, keyboard, numpy" >nul 2>nul
+".venv\Scripts\python.exe" -c "import cv2, mediapipe, numpy" >nul 2>nul
 if errorlevel 1 (
     echo Installing packages - this happens once and needs internet...
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet --upgrade pip
