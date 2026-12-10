@@ -24,7 +24,7 @@ VENV_DIR_NAME = "venv"
 ROOT_DIR_NAME = "WebSwing"
 
 # what gets copied into the staging folder on every launch
-STAGE_ITEMS = ("webswing.py", "models", "assets", "requirements.txt")
+STAGE_ITEMS = ("webswing.py", "models", "requirements.txt")
 
 PROGRAMDATA_FALLBACK = r"C:\ProgramData"
 
