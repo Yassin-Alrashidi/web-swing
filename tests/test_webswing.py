@@ -285,21 +285,29 @@ class TestStateMachine(unittest.TestCase):
         m = self.make()
         m.update(True, 0.0)
         m.update(True, 0.033)
-        m.update(False, 0.066)
-        m.update(False, 0.200)                     # gone 134 ms: released
+        now = 0.066
+        while now < 0.033 + m.commit_s + 0.1:       # the pair goes out first
+            m.update(False, now)
+            now += 0.033
+        m.update(False, now + 0.2)                  # gone long enough: released
         self.assertFalse(m.held)
-        fires = sum(m.update(True, 0.233 + i * 0.033) for i in range(6))
-        self.assertEqual(fires, 0, "the hand came back inside REARM_MS")
         self.assertEqual(m.fire_count, 1)
+        fires = sum(m.update(True, now + 0.233 + i * 0.033) for i in range(6))
+        self.assertEqual(fires, 0, "the hand came back inside the resume window")
+        self.assertTrue(m.held, "and that is the same swing carrying on")
+        self.assertEqual(m.resumed, 1)
 
     def test_a_real_release_then_a_new_pose_is_one_more_swing(self):
         m = self.make()
         m.update(True, 0.0)
         self.assertTrue(m.update(True, 0.033))
-        for i in range(12):                        # 400 ms gone: a real release
-            m.update(False, 0.066 + i * 0.033)
+        gone = 0.066
+        while gone < 0.066 + m.commit_s + 0.1:      # past the pair, then released
+            m.update(False, gone)
+            gone += 0.033
         self.assertFalse(m.held)
-        fires = sum(m.update(True, 0.466 + i * 0.033) for i in range(12))
+        gone += ws.SWING_RESUME_S + 0.1             # and past the resume window
+        fires = sum(m.update(True, gone + i * 0.033) for i in range(12))
         self.assertEqual(fires, 1)
         self.assertEqual(m.fire_count, 2)
 
@@ -467,14 +475,21 @@ class TestKeyRouter(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
         self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
 
-    def test_letting_go_during_the_gap_cancels_the_swing_entirely(self):
+    def test_letting_go_during_the_gap_still_sends_the_web(self):
+        """He reported a jump with no swing. The jump is tapped first, so a hand
+        that relaxes inside the gap used to cancel the web and leave the jump on
+        its own. The pair is committed now: the web always follows."""
         backend, router = self.make(tap_ms=10, delay_ms=400)
         router.request(swing=True, fire=True)
         self.assertTrue(self.wait_for(lambda: (ws.KEY_JUMP, "up") in backend.sequence()))
-        router.request(swing=False)
-        time.sleep(0.6)
-        self.assertNotIn((ws.KEY_SWING, "down"), backend.sequence())
-        self.assertEqual(backend.keys_down(), set())
+        router.request(swing=False)                 # his hand relaxed in the gap
+        time.sleep(0.8)
+        sequence = backend.sequence()
+        self.assertIn((ws.KEY_SWING, "down"), sequence,
+                      "the jump went out alone: the web has to follow it")
+        self.assertEqual(backend.keys_down(), set(), "and it has to come back up")
+        self.assertLess(sequence.index((ws.KEY_JUMP, "down")),
+                        sequence.index((ws.KEY_SWING, "down")))
 
     def test_a_fist_cancels_a_swing_and_takes_the_jump_key(self):
         backend, router = self.make()
@@ -614,7 +629,9 @@ class TestControls(unittest.TestCase):
     def test_two_separate_gestures_are_two_swings(self):
         backend, router, machine = self.make()
         self.drive(router, machine, 0.5, pose=True)
-        self.drive(router, machine, 0.4)
+        # the pose has to be gone longer than the resume window, or it is the same
+        # swing carrying on and it must not jump a second time
+        self.drive(router, machine, ws.SWING_RESUME_S + 0.2)
         self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
         self.drive(router, machine, 0.5, pose=True)
         self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 2)
@@ -2730,8 +2747,11 @@ class TestPalmBaseline(unittest.TestCase):
         for _ in range(40):
             base.update([40.0])
         self.assertFalse(base.is_forward(40.0))
-        self.assertFalse(base.is_forward(44.0))
-        self.assertTrue(base.is_forward(48.0))
+        self.assertFalse(base.is_forward(48.0),
+                         "a hand a fifth bigger than usual is not a push any more")
+        self.assertFalse(base.is_forward(52.0))
+        self.assertTrue(base.is_forward(54.0),
+                        "a real push towards the camera still has to read as one")
 
     def test_a_long_walk_does_not_become_the_new_normal(self):
         base = ws.PalmBaseline(samples=60)
@@ -2842,9 +2862,10 @@ class TestTheFourAdditions(unittest.TestCase):
         ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.0)
         ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.04)
         self.assertTrue(self.wait_for(lambda: ws.KEY_SWING in backend.keys_down()))
-        # he opens his hand: the swing goes now, not thirty frames from now
+        # he opens his hand once the pair is out: the swing goes now, not thirty
+        # frames from now
         ws.route_gestures(machine, router, pose=False, fist=False, walk=False,
-                          release=True, now=0.10)
+                          release=True, now=0.04 + machine.commit_s + 0.02)
         self.assertFalse(machine.held, "the swing must be let go on the frame he opens")
         self.assertTrue(self.wait_for(lambda: ws.KEY_SWING not in backend.keys_down()))
         self.assertNotIn(ws.KEY_WALK, backend.keys_down(),
@@ -2967,7 +2988,9 @@ class TestTheReleaseRegression(unittest.TestCase):
 
     def swing_first(self, fg, machine, router):
         t = 0.0
-        for _ in range(4):
+        # long enough for the pair of keys to be out and committed: before that a
+        # release waits, because a jump on its own is the bug he reported
+        for _ in range(14):
             t += 0.033
             self.frame(fg, machine, router, t, ("HORNS_PHOTO", "Right", 0.0, 0.0))
         self.assertTrue(machine.held, "the pose has to be holding before anything is released")
@@ -3023,7 +3046,11 @@ class TestTheReleaseRegression(unittest.TestCase):
         self.frame(fg, machine, router, t, ("OPEN_PALM", "Right", 0.0, 0.0))
         t += 0.033
         self.frame(fg, machine, router, t, ("OPEN_PALM", "Right", 0.0, 0.0))
-        t += ws.DIVE_AFTER_SWING_S + 0.1        # the quiet window has passed
+        # the swing has to be over, and the quiet window after it has to pass
+        while machine.held:
+            t += 0.033
+            self.frame(fg, machine, router, t, ("OPEN_PALM", "Right", 0.0, 0.0))
+        t += ws.DIVE_AFTER_SWING_S + 0.3
         dived = False
         for step in range(6):
             t += 0.033
@@ -3186,6 +3213,38 @@ class TestTheCrawlThroughTheWiring(unittest.TestCase):
         self.assertTrue(router.calls[-1].get("walk"),
                         "and the crawl has to hold the walk key")
 
+    def test_a_palm_that_reads_flat_only_now_and_then_never_presses_the_walk_key(self):
+        """A palm that flickers in and out of reading level is not a held crawl."""
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        for step in range(14):
+            t += 0.033
+            self.frame(fg, machine, router, t, step % 2 == 0,
+                       ("OPEN_PALM", "Right", 0.0, 0.0))
+        self.assertFalse(any(c.get("walk") or c.get("crawl") for c in router.calls),
+                         "a flat palm that keeps flickering pressed the walk key")
+
+    def test_a_dropped_frame_does_not_stop_a_flat_palm_he_is_holding(self):
+        """The other half of it: a real held palm survives a frame the model missed."""
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        for _ in range(4):
+            t += 0.033
+            self.frame(fg, machine, router, t, True, ("OPEN_PALM", "Right", 0.0, 0.0))
+        t += 0.033
+        self.frame(fg, machine, router, t, True)          # the model missed one frame
+        decision = None
+        for _ in range(3):
+            t += 0.033
+            decision = self.frame(fg, machine, router, t, True,
+                                  ("OPEN_PALM", "Right", 0.0, 0.0))
+        self.assertTrue(decision["crawl"],
+                        "one dropped frame must not lose a palm he is holding still")
+
     def test_the_swing_keeps_its_hand_and_the_other_one_still_looks(self):
         machine = ws.GestureStateMachine()
         fg = ws.FrameGestures()
@@ -3203,6 +3262,183 @@ class TestTheCrawlThroughTheWiring(unittest.TestCase):
         self.assertIsNotNone(decision["look_hand"],
                              "the camera hand must not be stolen in the middle of a swing")
         self.assertTrue(machine.held, "and the swing has to stay held")
+
+
+class TestTheSwingOnAJitteryHand(unittest.TestCase):
+    """What he reported: the pose fired the jump and the web never came.
+
+    These frames are the real captures, fed the way the camera loop feeds them,
+    with the hand dropping out and coming back the way it does on a cheap webcam
+    at night, and the keys going to a real router on a real thread.
+    """
+
+    @staticmethod
+    def result(*hands):
+        landmarks, categories = [], []
+        for name, label, dx, dy in hands:
+            rec = fx.__dict__[name]
+            landmarks.append([type("LM", (), {"x": x + dx, "y": y + dy, "z": 0.0})()
+                              for x, y in rec["landmarks"]])
+            categories.append([type("Cat", (), {"category_name": label})()])
+        return type("Result", (), {"hand_landmarks": landmarks,
+                                   "handedness": categories})()
+
+    def make(self):
+        backend = KeyLog()
+        router = ws.KeyRouter(backend)
+        router.start()
+        self.addCleanup(router.stop)
+        return backend, router
+
+    def wait_for(self, predicate, timeout=2.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def feed(self, fg, machine, router, now, *hands):
+        hands_read = ws.read_hands(self.result(*hands), 320, 240, fg.palm_baseline)
+        decision = fg.decide(hands_read, machine, True, True, now)
+        ws.route_gestures(machine, router, pose=decision["pose"], fist=decision["fist"],
+                          walk=decision["walk"], crawl=decision["crawl"],
+                          release=decision["release"], dive=decision["dive"],
+                          focused=True, now=now)
+        return decision
+
+    def test_a_pose_that_jitters_still_sends_the_jump_and_the_web(self):
+        backend, router = self.make()
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        t = 0.0
+        plan = [("HORNS_PHOTO", "Right"), ("HORNS_PHOTO", "Right"),
+                ("HORNS_PHOTO", "Right"), (None, None),
+                ("HORNS_PHOTO", "Right"), ("OPEN_PALM", "Right"), (None, None),
+                ("HORNS_PHOTO", "Right"), (None, None), ("HORNS_PHOTO", "Right")]
+        for name, label in plan:
+            t += 0.033
+            if name is None:
+                self.feed(fg, machine, router, t)          # a dropped frame
+            else:
+                self.feed(fg, machine, router, t, (name, label, 0.0, 0.0))
+            time.sleep(0.033)
+        self.assertTrue(self.wait_for(lambda: ws.KEY_SWING in backend.keys_down()
+                                      or (ws.KEY_SWING, "down") in backend.sequence()))
+        sequence = backend.sequence()
+        self.assertIn((ws.KEY_JUMP, "down"), sequence, "the jump never went out")
+        self.assertIn((ws.KEY_SWING, "down"), sequence,
+                      "the jump went out on its own: the web has to follow it")
+        self.assertLess(sequence.index((ws.KEY_JUMP, "down")),
+                        sequence.index((ws.KEY_SWING, "down")))
+        self.assertEqual(sequence.count((ws.KEY_JUMP, "down")), 1,
+                         "the jitter fired a second jump")
+        for _ in range(10):                                # he lets the hand drop
+            t += 0.033
+            self.feed(fg, machine, router, t)
+            time.sleep(0.033)
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()),
+                        "a key stayed down after the hand went away")
+
+    def test_the_pose_coming_back_holds_the_web_again_without_a_second_jump(self):
+        backend, router = self.make()
+        router.request(swing=True, fire=True)
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        router.request(swing=False)                        # he let go
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
+        router.request(swing=True)                         # and the pose is back
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}),
+                        "the pose came back and the web did not")
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1,
+                         "coming back inside the resume window must not jump again")
+
+
+class TestTheWalkAfterASwing(unittest.TestCase):
+    """Letting the web go ends with an open hand, and an open hand walks."""
+
+    @staticmethod
+    def result(*hands):
+        landmarks, categories = [], []
+        for name, label, dx, dy in hands:
+            rec = fx.__dict__[name]
+            landmarks.append([type("LM", (), {"x": x + dx, "y": y + dy, "z": 0.0})()
+                              for x, y in rec["landmarks"]])
+            categories.append([type("Cat", (), {"category_name": label})()])
+        return type("Result", (), {"hand_landmarks": landmarks,
+                                   "handedness": categories})()
+
+    def frame(self, fg, machine, router, now, *hands):
+        hands_read = ws.read_hands(self.result(*hands), 320, 240, fg.palm_baseline,
+                                   flat_test=(lambda pts3: True))
+        decision = fg.decide(hands_read, machine, True, True, now)
+        ws.route_gestures(machine, router, pose=decision["pose"], fist=decision["fist"],
+                          walk=decision["walk"], crawl=decision["crawl"],
+                          release=decision["release"], dive=decision["dive"],
+                          focused=True, now=now)
+        return decision
+
+    def test_the_walk_waits_half_a_second_after_a_swing_ends(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        for _ in range(14):                    # a swing, held long enough to commit
+            t += 0.033
+            self.frame(fg, machine, router, t, ("HORNS_PHOTO", "Right", 0.0, 0.0))
+        self.assertTrue(machine.held)
+        released_at = None
+        walked_at = None
+        for _ in range(45):                    # he opens the hand and holds it flat
+            t += 0.033
+            decision = self.frame(fg, machine, router, t,
+                                  ("OPEN_PALM", "Right", 0.0, 0.0))
+            if released_at is None and not machine.held:
+                released_at = t
+            if walked_at is None and (decision["walk"] or decision["crawl"]):
+                walked_at = t
+        self.assertIsNotNone(released_at)
+        self.assertIsNotNone(walked_at, "the flat palm never walked again at all")
+        self.assertGreaterEqual(
+            walked_at - released_at, ws.SWING_WALK_LOCKOUT_S - 0.02,
+            "opening the hand to let go of the web walked him off the roof")
+
+
+class TestTheDiagnosticLine(unittest.TestCase):
+    """The line he asked for: palm size, baseline, the shape, the swing timer."""
+
+    def test_the_diag_line_carries_the_numbers_and_the_shape(self):
+        text = ws.diag_label(118.0, 96.0, ws.SHAPE_POSE, ws.KeyRouter.SWING_HELD,
+                             1.4, 0.0)
+        self.assertIn("118", text)
+        self.assertIn("96", text)
+        self.assertIn("x1.23", text)
+        self.assertIn("pose", text)
+        self.assertIn("held 1.4s", text)
+
+    def test_the_diag_line_says_when_the_web_is_on_its_way(self):
+        text = ws.diag_label(0.0, 0.0, "", ws.KeyRouter.SWING_PENDING, 0.0, 0.0)
+        self.assertIn("arming", text)
+        self.assertIn("no shape", text)
+
+    def test_the_diag_line_is_not_a_setting(self):
+        text = ws.diag_label(118.0, 96.0, ws.SHAPE_CRAWL, ws.KeyRouter.SWING_IDLE, 0.0, 0.0)
+        self.assertNotIn("=", text)
+
+    def test_the_roles_line_says_which_hand_plays_and_which_one_looks(self):
+        hands = [((0, 0), "Right", ws.Role.SWING, False),
+                 ((0, 0), "Left", ws.Role.LOOK, False)]
+        text, colour = ws.roles_label(hands)
+        self.assertIn("PLAYS", text)
+        self.assertIn("TURNS THE VIEW", text)
+
+    def test_one_hand_plays_and_turns_the_view(self):
+        hands = [((0, 0), "Right", ws.Role.GESTURE, False)]
+        text, colour = ws.roles_label(hands)
+        self.assertIn("PLAYS AND TURNS THE VIEW", text)
+
+    def test_with_no_hands_it_still_says_the_rule(self):
+        text, colour = ws.roles_label([])
+        self.assertIn("ONE HAND PLAYS", text)
 
 
 class TestCameraChoice(unittest.TestCase):

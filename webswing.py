@@ -56,7 +56,7 @@ import numpy as np
 # CONFIG - every tunable number lives here
 # ---------------------------------------------------------------------------
 
-VERSION = "2.0"
+VERSION = "3.0"
 
 # --- camera ---
 CAMERA_INDEX = 0            # 0 = first webcam. Use --list-cameras to find another.
@@ -82,7 +82,10 @@ KEY_DIVE = "x"          # a fast drop of the hand taps it (the game's Perch/Dive
 KEY_SEND_MODE = "scancode"  # "scancode" (works with most games) or "vk"
 JUMP_TO_SWING_DELAY_MS = 220    # Space up -> Shift down (~7 game frames at 30 fps)
 TAP_HOLD_MS = 30                # Space is one tap: down this long, then up. Never held.
+SWING_MIN_HOLD_MS = 250         # once Space is out, Shift holds at least this long
 SWING_MAX_HOLD_MS = 20000       # safety cap: Shift can never stay down longer than this
+SWING_RESUME_S = 1.0            # the pose back within this long continues the same swing
+SWING_WALK_LOCKOUT_S = 0.5      # no walk for this long after a swing ends
 
 # --- left hand: camera look ---
 # Nothing here is for him to tune. The tool watches how he actually moves his hand
@@ -122,15 +125,16 @@ DIVE_SWIPE_SHARE = 0.20     # a drop of this much of the frame height ...
 DIVE_SWIPE_WINDOW_S = 0.22  # ... inside this long is a swipe, not a drift
 
 # --- a flat palm: wall crawl ---
-CRAWL_FRAMES = 4            # frames a still flat palm has to agree before the walk key
+CRAWL_FRAMES = 4            # frames the palm has to hold its place before it counts as still
+CRAWL_CONFIRM_FRAMES = 2    # ... and then this many frames of it before the walk key
 PALM_FLAT_MIN = 0.78        # how far the palm has to face the floor
-CRAWL_STILL_SHARE = 0.025   # ... and it has to hold still this much of the frame
+CRAWL_STILL_SHARE = 0.035   # ... and it has to hold still this much of the frame
 EDGE_MARGIN = 0.10          # a hand this close to the frame edge is leaving it
 DIVE_WALK_QUIET_S = 0.5     # after a dive the walk stays off while the hand falls
 DIVE_AFTER_SWING_S = 0.45   # letting go of a swing and dropping the hand is not a dive
 
 # --- the three gestures ---
-WALK_NEAR_SCALE = 1.15      # "pushed forward" = the hand reads this much bigger than usual
+WALK_NEAR_SCALE = 1.35      # "pushed forward" = the hand reads this much bigger than usual
 FIST_FRAMES = 2             # frames a fist has to agree before jump moves
 WALK_FRAMES = 2             # frames an open hand has to agree before walk moves
 PALM_BASELINE_SAMPLES = 240 # how much history "how big his hand usually looks" keeps
@@ -404,7 +408,9 @@ class GestureStateMachine:
 
     def __init__(self, confirm_frames=CONFIRM_FRAMES, cooldown_ms=COOLDOWN_MS,
                  release_ms=RELEASE_MS, rearm_ms=REARM_MS,
-                 release_frames=RELEASE_FRAMES, rearm_frames=REARM_FRAMES):
+                 release_frames=RELEASE_FRAMES, rearm_frames=REARM_FRAMES,
+                 commit_ms=JUMP_TO_SWING_DELAY_MS + 80,
+                 resume_s=SWING_RESUME_S):
         self.confirm_frames = max(1, int(confirm_frames))
         self.cooldown_s = max(0.0, float(cooldown_ms) / 1000.0)
         self.release_frames = max(1, int(release_frames))
@@ -419,6 +425,13 @@ class GestureStateMachine:
         self.last_fire_at = -1e9
         self.held_at = 0.0
         self.fire_count = 0
+        # a swing is a pair of keys. Until both have gone out, letting go must not
+        # leave the jump on its own, so the release waits for the pair to finish
+        self.commit_s = max(0.0, float(commit_ms) / 1000.0)
+        self.resume_s = max(0.0, float(resume_s))
+        self.released_at = None
+        self.release_wanted = False
+        self.resumed = 0
 
     @property
     def held(self) -> bool:
@@ -430,6 +443,8 @@ class GestureStateMachine:
         self.confirm_count = 0
         self.absent_since = None
         self.cooldown_until = 0.0
+        self.released_at = None
+        self.release_wanted = False
         self.ready_at = 0.0 if now is None else now + self.rearm_s
 
     def release(self, now: float):
@@ -438,12 +453,26 @@ class GestureStateMachine:
         The normal release waits for the pose to be gone for a few frames, which
         is right for a flicker and wrong for this: when he opens his hand on
         purpose he wants the web let go on that frame, so the arc is his.
+
+        One exception, and it is the whole reason this is not a plain flag: the
+        swing is two keys, jump then the web. Opening the hand inside that first
+        quarter of a second would send the jump and cancel the web, which is the
+        bug he reported. So the release is held until the pair has gone out.
         """
-        if self.state == self.HELD:
-            self.state = self.ARMED
-            self.absent_since = None
-            self.confirm_count = 0
-            self.ready_at = now + self.rearm_s
+        if self.state != self.HELD:
+            return
+        if now - self.held_at < self.commit_s:
+            self.release_wanted = True
+            return
+        self._let_go(now)
+
+    def _let_go(self, now: float):
+        self.state = self.ARMED
+        self.absent_since = None
+        self.confirm_count = 0
+        self.ready_at = now + self.rearm_s
+        self.released_at = now
+        self.release_wanted = False
 
     def adapt_to_frame_interval(self, dt: float):
         """Hold the same number of frames, whatever rate the frames arrive at.
@@ -470,6 +499,14 @@ class GestureStateMachine:
             if self.state == self.HELD:
                 self.confirm_count = 0
                 return False
+            if self.released_at is not None and now - self.released_at <= self.resume_s:
+                # the pose came back inside the resume window: that is the same
+                # swing carrying on, not a new one, so it must not jump again
+                self.state = self.HELD
+                self.held_at = now
+                self.released_at = None
+                self.resumed += 1
+                return False
             if now < self.ready_at or now < self.cooldown_until:
                 self.confirm_count = 0
                 return False
@@ -488,9 +525,9 @@ class GestureStateMachine:
         if self.absent_since is None:
             self.absent_since = now
         absent_for = now - self.absent_since
-        if self.state == self.HELD and absent_for >= self.release_s:
-            self.state = self.ARMED
-            self.ready_at = self.absent_since + self.rearm_s
+        if self.state == self.HELD and now - self.held_at >= self.commit_s:
+            if self.release_wanted or absent_for >= self.release_s:
+                self._let_go(now)
         return False
 
 
@@ -672,9 +709,17 @@ class KeyRouter:
         always sees the release;
       * jump is down for exactly as long as the fist is closed, except for the
         one tap the swing needs before its key goes down;
+      * a swing is one pair of keys, not two decisions: the moment the jump is
+        tapped the web is committed, so it goes down on schedule whatever the
+        hand does next. A jump on its own is the bug he reported, and it cannot
+        happen from here any more;
       * a closed fist cancels a swing in flight, so the pose can never leave
         jump stuck down from a fist.
     """
+
+    SWING_IDLE = "idle"
+    SWING_PENDING = "pending"     # jump tapped, the web is on its way
+    SWING_HELD = "held"           # the web key is down
 
     def __init__(self, backend: KeyBackend, tick_s: float = 0.01,
                  jump_key: str = KEY_JUMP, swing_key: str = KEY_SWING,
@@ -682,7 +727,8 @@ class KeyRouter:
                  delay_ms: int = JUMP_TO_SWING_DELAY_MS,
                  max_hold_ms: int = SWING_MAX_HOLD_MS,
                  dive_key: str = KEY_DIVE, dive_tap_ms: int = DIVE_TAP_MS,
-                 dive_cooldown_ms: int = DIVE_COOLDOWN_MS):
+                 dive_cooldown_ms: int = DIVE_COOLDOWN_MS,
+                 min_hold_ms: int = SWING_MIN_HOLD_MS):
         self.backend = backend
         self.jump_key = jump_key
         self.swing_key = swing_key
@@ -697,6 +743,11 @@ class KeyRouter:
         self.tap_s = tap_ms / 1000.0
         self.delay_s = delay_ms / 1000.0
         self.max_hold_s = max_hold_ms / 1000.0
+        self.min_hold_s = max(0.0, min_hold_ms / 1000.0)
+        self._swing_phase = self.SWING_IDLE
+        self._release_wanted = False
+        self._release = False
+        self._resume_ok = True
         self.down = set()
         self.events = []
         self.sent = 0
@@ -714,7 +765,7 @@ class KeyRouter:
     # -- what the frame loop says ------------------------------------------
 
     def request(self, walk: bool = False, fist: bool = False, swing: bool = False,
-                fire: bool = False, dive: bool = False):
+                fire: bool = False, dive: bool = False, release: bool = False):
         """Say what he is doing now. Never blocks, never sends anything itself."""
         with self._lock:
             self._walk = bool(walk)
@@ -724,11 +775,19 @@ class KeyRouter:
                 self._fire = True
             if dive:
                 self._dive = True
+            if release:
+                self._release = True
 
     @property
     def keys_down(self) -> set:
         with self._lock:
             return set(self.down)
+
+    @property
+    def swing_phase(self) -> str:
+        """For the diagnostic line: idle, pending (jump out, web on its way) or held."""
+        with self._lock:
+            return self._swing_phase
 
     # -- the decision ------------------------------------------------------
 
@@ -736,22 +795,48 @@ class KeyRouter:
         with self._lock:
             walk, fist, swing = self._walk, self._fist, self._swing
             fire, self._fire = self._fire, False
-            if fist:
-                # a closed fist is never a swing: cancel anything the pose started
-                self._tap_until = None
-                self._swing_at = None
-            elif fire:
+            release, self._release = self._release, False
+            if fire:
+                # the jump and the web are one gesture: tapping the jump commits
+                # the pair, and nothing he does in the next quarter of a second
+                # takes the web back off it
                 self._tap_until = now + self.tap_s
                 self._swing_at = now + self.tap_s + self.delay_s
-            if not swing and self._swing_at is not None and self.swing_key not in self.down:
-                self._swing_at = None        # he let go before the swing key went down
+                self._swing_phase = self.SWING_PENDING
+                self._release_wanted = False
+                self._resume_ok = True
+            if release and self.swing_key not in self.down:
+                # he let go before the web key was down: the pair still finishes,
+                # and the release lands the moment it has been held long enough
+                self._release_wanted = True
             if self.swing_key in self.down and now - self._shift_from >= self.max_hold_s:
-                self._tap_until = self._swing_at = None       # safety cap
+                self._tap_until = None                        # safety cap
+                self._swing_at = None
+                self._swing_phase = self.SWING_IDLE
+                self._resume_ok = False
             want_tap = self._tap_until is not None and now < self._tap_until and not fist
             want_jump = fist
-            want_shift = (self._swing_at is not None and now >= self._swing_at
-                          and swing and not fist)
-            want_walk = walk and not fist and not swing and not want_tap
+            want_shift = False
+            if self._swing_phase == self.SWING_PENDING:
+                # never in the same tick the jump comes up: the game has to see it
+                if self._swing_at is not None and now >= self._swing_at \
+                        and self.jump_key not in self.down:
+                    want_shift = True
+            elif self._swing_phase == self.SWING_HELD:
+                if fist:
+                    want_shift = False       # the fist is the jump: never both at once
+                elif now - self._shift_from < self.min_hold_s:
+                    want_shift = True        # the pair always completes
+                elif self._release_wanted or not swing:
+                    want_shift = False
+                else:
+                    want_shift = True
+            elif swing and not fist and self._resume_ok:
+                # the pose came back inside the resume window: the same swing
+                # carries on, with no second jump
+                want_shift = True
+            want_walk = (walk and not fist and not swing and not want_tap
+                         and not want_shift)
 
             # 1. everything that has to come up, in this order
             released = False
@@ -762,6 +847,8 @@ class KeyRouter:
                 released = True
             if self.swing_key in self.down and not want_shift:
                 self._send(self.swing_key, up=True)
+                self._swing_phase = self.SWING_IDLE
+                self._release_wanted = False
                 released = True
             if self.jump_key in self.down and not (want_jump or want_tap):
                 self._send(self.jump_key, up=True)
@@ -779,6 +866,8 @@ class KeyRouter:
                     and self.jump_key not in self.down:
                 self._send(self.swing_key, up=False)
                 self._shift_from = now
+                self._swing_phase = self.SWING_HELD
+                self._swing_at = None
             if want_walk and self.walk_key not in self.down:
                 self._send(self.walk_key, up=False)
             if self._dive and now >= self._dive_next:
@@ -824,6 +913,10 @@ class KeyRouter:
         with self._lock:
             self._tap_until = None
             self._swing_at = None
+            self._swing_phase = self.SWING_IDLE
+            self._release_wanted = False
+            self._release = False
+            self._resume_ok = False
             self._dive = False
             self._dive_until = None
             for key in list(self.down):
@@ -1548,8 +1641,12 @@ class CameraLook:
         if self._fixed_dead_zone is not None:
             self.dead_zone_eff = self._fixed_dead_zone
         else:
-            self.dead_zone_eff = max(LOOK_DEAD_MIN, 3.0 * shake,
-                                     LOOK_DEAD_SHARE * self.range_est)
+            # a hand that was moving while it watched is not a shaky hand: the
+            # still circle may never eat more than half the range it just
+            # measured, or a fast hand at startup leaves a view that never turns
+            still_circle = max(LOOK_DEAD_MIN, 3.0 * shake)
+            still_circle = min(still_circle, max(LOOK_DEAD_MIN, 0.5 * self.range_est))
+            self.dead_zone_eff = max(still_circle, LOOK_DEAD_SHARE * self.range_est)
         self.neutral = centre
         self.learning = False
         self._samples = []
@@ -2247,7 +2344,9 @@ class FrameGestures:
     def __init__(self):
         self.fist_latch = Latch(FIST_FRAMES)
         self.walk_latch = Latch(WALK_FRAMES)
-        self.crawl_latch = Latch(CRAWL_FRAMES)
+        # the stillness check is already four frames of evidence, so the latch on
+        # top of it only has to cover a single misread
+        self.crawl_latch = Latch(CRAWL_CONFIRM_FRAMES)
         self.palm_baseline = PalmBaseline()
         self.fist_release = FistReleaseGuard()
         self.swipe = SwipeDown()
@@ -2277,6 +2376,12 @@ class FrameGestures:
                     hand.shape = SHAPE_OTHER
             else:
                 self.still.reset(key)
+        # the swing ended on the last frame's routing: nothing may walk for a
+        # moment after it. This has to be read before the walk latches below, or
+        # the frame that opens the hand would walk him on the same frame
+        if self.was_held and not machine.held:
+            self.walk_block_until = max(self.walk_block_until,
+                                        now + SWING_WALK_LOCKOUT_S)
         gesture, look_hand = assign_roles(hands, swap, look_wanted)
         verdict = gesture.verdict if gesture is not None else HandVerdict()
         pose = gesture is not None and gesture.shape == SHAPE_POSE
@@ -2344,6 +2449,10 @@ class SharedState:
         self.jumping = False
         self.gesture_shape = ""
         self.swing_hold_s = 0.0
+        self.palm_px = 0.0
+        self.palm_base = 0.0
+        self.swing_phase = "idle"
+        self.hand_count = 0
         self.last_fire_at = -1e9
         self.combo = 0
         self.best_combo = 0
@@ -2436,7 +2545,7 @@ def route_gestures(machine: GestureStateMachine, router: KeyRouter, *,
     busy = fist or machine.held
     router.request(walk=(walk or crawl) and not busy and not dive,
                    fist=fist, swing=machine.held, fire=fired,
-                   dive=dive and not busy)
+                   dive=dive and not busy, release=release)
     return fired
 
 
@@ -2671,6 +2780,10 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             shared.jumping = fist
             shared.gesture_shape = gesture.shape if gesture is not None else ""
             shared.swing_hold_s = machine.hold_for(now2)
+            shared.palm_px = verdict.palm_px
+            shared.palm_base = frame_gestures.palm_baseline.baseline
+            shared.swing_phase = router.swing_phase
+            shared.hand_count = len(hands)
             shared.look_calibrating = look.learning
             shared.last_fire_at = machine.last_fire_at
             if fun is not None:
@@ -2761,6 +2874,59 @@ def sees_label(shape) -> tuple:
     if not shape:
         return "SEES: NO HAND", (150, 150, 150)
     return SHAPE_WORDS.get(shape, "SEES: HAND, NO GESTURE"), (0, 220, 255)
+
+
+ROLE_WORDS = {
+    Role.SWING: "PLAYS",
+    Role.GESTURE: "PLAYS",
+    Role.LOOK: "TURNS THE VIEW",
+    Role.IDLE: "-",
+}
+
+
+def hand_name(label) -> str:
+    return (resolved_label(label, SWAP_HANDEDNESS) or label or "?").upper()
+
+
+def roles_label(hands) -> tuple:
+    """One line saying which hand plays and which one only turns the view.
+
+    He asked whether it is one hand or two. It is whichever he shows it: one
+    hand does the gestures and the camera, two hands split the jobs and the
+    second one never presses anything.
+    """
+    if not hands:
+        return "HANDS: ONE HAND PLAYS, THE OTHER TURNS THE VIEW", (150, 150, 150)
+    playing = [h for h in hands if h[2] in (Role.SWING, Role.GESTURE)]
+    looking = [h for h in hands if h[2] == Role.LOOK]
+    if playing and looking:
+        return (f"HANDS: {hand_name(playing[0][1])} PLAYS - "
+                f"{hand_name(looking[0][1])} TURNS THE VIEW", (0, 255, 0))
+    if playing:
+        return f"HANDS: {hand_name(playing[0][1])} PLAYS AND TURNS THE VIEW", (0, 220, 255)
+    if looking:
+        return f"HANDS: {hand_name(looking[0][1])} TURNS THE VIEW", (255, 160, 0)
+    return "HANDS: ONE HAND PLAYS, THE OTHER TURNS THE VIEW", (150, 150, 150)
+
+
+def diag_label(palm_px, palm_base, shape, phase, hold_s, cooldown_left) -> str:
+    """The numbers behind what it read. For working out why something missed.
+
+    Palm size in pixels, the baseline it is compared with, the shape it read and
+    where the swing timer is. Nothing here is a setting: he does not tune it, it
+    is there so a missed gesture has a reason on screen instead of a guess.
+    """
+    ratio = (palm_px / palm_base) if palm_base > 0 else 0.0
+    if phase == KeyRouter.SWING_HELD:
+        timer = f"held {hold_s:.1f}s"
+    elif phase == KeyRouter.SWING_PENDING:
+        timer = "arming"
+    elif cooldown_left > 0.0:
+        timer = f"cooldown {cooldown_left:.1f}s"
+    else:
+        timer = "idle"
+    return (f"DIAG palm {palm_px:.0f}px base {palm_base:.0f} x{ratio:.2f} | "
+            f"{shape or 'no shape'} | swing {timer}")
 
 
 def look_label(look_on, suspended, hand_present, learning=False):
@@ -3126,6 +3292,9 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
         crawling = shared.crawling
         jumping = shared.jumping
         gesture_shape = shared.gesture_shape
+        palm_px = shared.palm_px
+        palm_base = shared.palm_base
+        swing_phase = shared.swing_phase
         combo = shared.combo
         session_swings = shared.session_swings
         error = shared.error
@@ -3172,6 +3341,15 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
 
     sees_text, sees_colour = sees_label(gesture_shape)
     cv2.putText(frame, sees_text, (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.5, sees_colour, 1)
+
+    roles_text, roles_colour = roles_label(hands)
+    cv2.putText(frame, roles_text, (10, 134), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                roles_colour, 1)
+
+    diag_text = diag_label(palm_px, palm_base, gesture_shape, swing_phase,
+                           swing_hold_s, cooldown_left)
+    cv2.putText(frame, diag_text, (10, 156), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                (150, 150, 150), 1)
 
     if verdict.fingers:
         txt = "  ".join(f"{n[0].upper()}:{verdict.fingers[n][0][:3]}"
