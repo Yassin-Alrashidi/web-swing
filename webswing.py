@@ -1,16 +1,23 @@
 """
 Web Swing - hand gestures to the keys of Marvel's Spider-Man Remastered.
 
-Three gestures, the same keys he would press by hand:
+Five things his hand can do, all of them keys he would press by hand:
 
     open hand pushed forward    holds W      (walk)
+    flat palm held level        holds W      (wall crawl - the game crawls by
+                                              moving into the wall)
     closed fist                 holds Space  (jump - the fist stays closed as
                                               long as he wants to hold the jump)
-    index + pinky up            Space once, then holds Shift (web swing)
+    index + pinky up            Space once, then holds Shift (web swing), and
+                                              opening the hand drops the web on
+                                              that frame so the arc is his
+    a fast drop of an open hand taps X       (dive)
 
 The poses cannot collide: a fist is never a swing, opening the hand out of a
-fist lets Space go before anything else is pressed, and one hand can only hold
-one of them at a time.
+fist lets Space go before anything else is pressed, a dive never fires while a
+swing or a fist is using the hand, and one hand can only hold one of them at a
+time. The preview says which one it has read ("SEES: ...") so a missed gesture
+has a reason on screen.
 
 His other hand turns the camera. There is nothing to set up: the tool watches
 how he moves for the first couple of seconds and takes the centre, the range and
@@ -49,7 +56,7 @@ import numpy as np
 # CONFIG - every tunable number lives here
 # ---------------------------------------------------------------------------
 
-VERSION = "1.7"
+VERSION = "2.0"
 
 # --- camera ---
 CAMERA_INDEX = 0            # 0 = first webcam. Use --list-cameras to find another.
@@ -71,6 +78,7 @@ SEND_JUMP = True            # False = only press the swing key, jump yourself
 KEY_JUMP = "space"      # a closed fist holds it down
 KEY_SWING = "shift"     # the web-shooter pose holds it down
 KEY_WALK = "w"          # an open hand pushed forward holds it down
+KEY_DIVE = "x"          # a fast drop of the hand taps it (the game's Perch/Dive)
 KEY_SEND_MODE = "scancode"  # "scancode" (works with most games) or "vk"
 JUMP_TO_SWING_DELAY_MS = 220    # Space up -> Shift down (~7 game frames at 30 fps)
 TAP_HOLD_MS = 30                # Space is one tap: down this long, then up. Never held.
@@ -106,6 +114,20 @@ CURSOR_TOLERANCE = 3            # pointer drift in pixels that is not "he moved 
 LOOK_RECENTER_AFTER_S = 0.75    # hand out of view this long -> learn the new spot on return
 LOOK_YIELD_MS = 500             # hand look pauses this long after real mouse movement
 SWAP_HANDEDNESS = True          # the model's left/right labels assume a mirrored image
+
+# --- a fast drop of the hand: dive ---
+DIVE_TAP_MS = 40            # the dive key is a press, not a hold
+DIVE_COOLDOWN_MS = 800      # one dive per swipe, and not again for this long
+DIVE_SWIPE_SHARE = 0.20     # a drop of this much of the frame height ...
+DIVE_SWIPE_WINDOW_S = 0.22  # ... inside this long is a swipe, not a drift
+
+# --- a flat palm: wall crawl ---
+CRAWL_FRAMES = 4            # frames a still flat palm has to agree before the walk key
+PALM_FLAT_MIN = 0.78        # how far the palm has to face the floor
+CRAWL_STILL_SHARE = 0.025   # ... and it has to hold still this much of the frame
+EDGE_MARGIN = 0.10          # a hand this close to the frame edge is leaving it
+DIVE_WALK_QUIET_S = 0.5     # after a dive the walk stays off while the hand falls
+DIVE_AFTER_SWING_S = 0.45   # letting go of a swing and dropping the hand is not a dive
 
 # --- the three gestures ---
 WALK_NEAR_SCALE = 1.15      # "pushed forward" = the hand reads this much bigger than usual
@@ -210,8 +232,9 @@ SHAPE_POSE = "pose"         # index and pinky up: swing
 SHAPE_FIST = "fist"         # closed: jump
 SHAPE_OPEN = "open"         # all four up: walk, once it is pushed forward
 SHAPE_WALK = "walk"         # open and pushed forward
+SHAPE_CRAWL = "crawl"       # open and held flat: wall crawl
 SHAPE_OTHER = "other"       # anything else: free to turn the camera
-GESTURE_SHAPES = (SHAPE_POSE, SHAPE_FIST, SHAPE_WALK)
+GESTURE_SHAPES = (SHAPE_POSE, SHAPE_FIST, SHAPE_CRAWL, SHAPE_WALK)
 
 
 def _dist(a, b) -> float:
@@ -238,6 +261,50 @@ def landmarks_to_points(landmarks, frame_w: int, frame_h: int) -> np.ndarray:
         pts[i, 0] = float(lm.x) * frame_w
         pts[i, 1] = float(lm.y) * frame_h
     return pts
+
+
+def landmarks_to_points3(landmarks, frame_w: int, frame_h: int) -> np.ndarray:
+    """Normalized landmarks -> 21x3 points, depth kept.
+
+    MediaPipe's z is roughly in the same units as x, so it is scaled by the
+    frame width. That is not a measurement in millimetres, but it is enough to
+    tell which way the palm is facing.
+    """
+    pts = np.empty((21, 3), dtype=np.float64)
+    for i in range(21):
+        lm = landmarks[i]
+        pts[i, 0] = float(lm.x) * frame_w
+        pts[i, 1] = float(lm.y) * frame_h
+        pts[i, 2] = float(getattr(lm, "z", 0.0) or 0.0) * frame_w
+    return pts
+
+
+def palm_normal(pts3) -> np.ndarray:
+    """Unit vector out of the palm, or zeros when the hand is edge-on."""
+    wrist = np.asarray(pts3[WRIST], dtype=np.float64)
+    a = np.asarray(pts3[INDEX_MCP], dtype=np.float64) - wrist
+    b = np.asarray(pts3[PINKY_MCP], dtype=np.float64) - wrist
+    n = np.cross(a, b)
+    norm = float(np.linalg.norm(n))
+    if norm < 1e-6:
+        return np.zeros(3)
+    return n / norm
+
+
+def near_edge(centre, margin: float = EDGE_MARGIN) -> bool:
+    """True when the middle of the hand is close enough to the frame edge that
+    the hand is leaving (or entering) the picture."""
+    x, y = float(centre[0]), float(centre[1])
+    return x <= margin or x >= 1.0 - margin or y <= margin or y >= 1.0 - margin
+
+
+def palm_is_flat(normal) -> bool:
+    """True when the palm faces the floor (or the ceiling): the hand is level.
+
+    Which of the two it faces depends on which hand it is, and it does not
+    matter: a hand held flat is the wall-crawl gesture either way.
+    """
+    return abs(float(normal[1])) >= PALM_FLAT_MIN
 
 
 def finger_state(pts: np.ndarray, finger: str) -> tuple[str, float, float]:
@@ -364,6 +431,19 @@ class GestureStateMachine:
         self.absent_since = None
         self.cooldown_until = 0.0
         self.ready_at = 0.0 if now is None else now + self.rearm_s
+
+    def release(self, now: float):
+        """Let the swing go this instant: he spread his fingers to drop the web.
+
+        The normal release waits for the pose to be gone for a few frames, which
+        is right for a flicker and wrong for this: when he opens his hand on
+        purpose he wants the web let go on that frame, so the arc is his.
+        """
+        if self.state == self.HELD:
+            self.state = self.ARMED
+            self.absent_since = None
+            self.confirm_count = 0
+            self.ready_at = now + self.rearm_s
 
     def adapt_to_frame_interval(self, dt: float):
         """Hold the same number of frames, whatever rate the frames arrive at.
@@ -600,11 +680,19 @@ class KeyRouter:
                  jump_key: str = KEY_JUMP, swing_key: str = KEY_SWING,
                  walk_key: str = KEY_WALK, tap_ms: int = TAP_HOLD_MS,
                  delay_ms: int = JUMP_TO_SWING_DELAY_MS,
-                 max_hold_ms: int = SWING_MAX_HOLD_MS):
+                 max_hold_ms: int = SWING_MAX_HOLD_MS,
+                 dive_key: str = KEY_DIVE, dive_tap_ms: int = DIVE_TAP_MS,
+                 dive_cooldown_ms: int = DIVE_COOLDOWN_MS):
         self.backend = backend
         self.jump_key = jump_key
         self.swing_key = swing_key
         self.walk_key = walk_key
+        self.dive_key = dive_key
+        self.dive_tap_s = dive_tap_ms / 1000.0
+        self.dive_cooldown_s = dive_cooldown_ms / 1000.0
+        self._dive = False
+        self._dive_until = None
+        self._dive_next = 0.0
         self.tick_s = max(0.002, float(tick_s))
         self.tap_s = tap_ms / 1000.0
         self.delay_s = delay_ms / 1000.0
@@ -626,7 +714,7 @@ class KeyRouter:
     # -- what the frame loop says ------------------------------------------
 
     def request(self, walk: bool = False, fist: bool = False, swing: bool = False,
-                fire: bool = False):
+                fire: bool = False, dive: bool = False):
         """Say what he is doing now. Never blocks, never sends anything itself."""
         with self._lock:
             self._walk = bool(walk)
@@ -634,6 +722,8 @@ class KeyRouter:
             self._swing = bool(swing)
             if fire:
                 self._fire = True
+            if dive:
+                self._dive = True
 
     @property
     def keys_down(self) -> set:
@@ -665,6 +755,11 @@ class KeyRouter:
 
             # 1. everything that has to come up, in this order
             released = False
+            if self.dive_key in self.down and (self._dive_until is None
+                                               or now >= self._dive_until):
+                self._send(self.dive_key, up=True)
+                self._dive_until = None
+                released = True
             if self.swing_key in self.down and not want_shift:
                 self._send(self.swing_key, up=True)
                 released = True
@@ -686,6 +781,12 @@ class KeyRouter:
                 self._shift_from = now
             if want_walk and self.walk_key not in self.down:
                 self._send(self.walk_key, up=False)
+            if self._dive and now >= self._dive_next:
+                self._dive = False
+                self._dive_until = now + self.dive_tap_s
+                self._dive_next = now + self.dive_cooldown_s
+                if self.dive_key not in self.down:
+                    self._send(self.dive_key, up=False)
 
     def _send(self, key: str, up: bool) -> None:
         if up:
@@ -723,6 +824,8 @@ class KeyRouter:
         with self._lock:
             self._tap_until = None
             self._swing_at = None
+            self._dive = False
+            self._dive_until = None
             for key in list(self.down):
                 try:
                     self._send(key, up=True)
@@ -1023,10 +1126,11 @@ def assign_roles(hands, swap: bool = SWAP_HANDEDNESS, look_wanted: bool = True):
     """Return (gesture_hand, look_hand). One hand in view can do both.
 
     A hand that is making a gesture owns the keys, in this order of priority:
-    the swing pose, then a closed fist, then an open hand pushed forward. Any
-    hand that is not making a gesture may turn the camera, so his left hand
-    looks while his right hand swings, and a single hand does whichever it is
-    shaped for without him choosing a mode.
+    the swing pose, then a closed fist, then a flat palm, then an open hand
+    pushed forward. Every other hand may turn the camera, whatever shape it is
+    in: only one hand can hold the keys, and the other one is his camera hand
+    whether it is open, level or making a gesture that lost the keys. A closed
+    fist is the exception - it never turns the camera.
     """
     gesture = None
     for shape in GESTURE_SHAPES:
@@ -1039,7 +1143,10 @@ def assign_roles(hands, swap: bool = SWAP_HANDEDNESS, look_wanted: bool = True):
 
     if not look_wanted:
         return gesture, None
-    candidates = [h for h in hands if h is not gesture and h.shape == SHAPE_OTHER]
+    # any hand that is not working the keys may turn the camera - a hand that
+    # happens to be shaped like a gesture but lost the keys to another hand is
+    # still his camera hand. A closed fist is the one exception: it is a fist.
+    candidates = [h for h in hands if h is not gesture and h.shape != SHAPE_FIST]
     look = None
     for hand in candidates:
         if resolved_label(hand.label, swap) == "left":
@@ -1075,6 +1182,150 @@ class Latch:
     def reset(self) -> None:
         self.value = False
         self._count = 0
+
+
+class PalmStill:
+    """Is that hand holding still? A palm moving sideways is turning the view.
+
+    The wall crawl is a held position, not a movement: his hand sits flat and
+    level. A hand sweeping sideways to turn the camera can pass through the same
+    shape for a frame or two, and it must not take the walk key on the way. Each
+    hand is followed by its label, so two hands in view do not confuse it.
+    """
+
+    def __init__(self, frames: int = CRAWL_FRAMES, share: float = CRAWL_STILL_SHARE):
+        self.frames = max(2, int(frames))
+        self.share = float(share)
+        self._tracks = {}
+
+    def reset(self, key=None) -> None:
+        if key is None:
+            self._tracks = {}
+        else:
+            self._tracks.pop(key, None)
+
+    def update(self, key, centre) -> bool:
+        if centre is None:
+            self._tracks.pop(key, None)
+            return False
+        track = self._tracks.setdefault(key, [])
+        track.append((float(centre[0]), float(centre[1])))
+        if len(track) > self.frames:
+            del track[:len(track) - self.frames]
+        if len(track) < self.frames:
+            return False
+        xs = [p[0] for p in track]
+        ys = [p[1] for p in track]
+        return (max(xs) - min(xs) <= self.share) and (max(ys) - min(ys) <= self.share)
+
+
+class SwingHand:
+    """Follows the hand that is holding the swing, so opening it lets the web go.
+
+    The pose hand stops being a gesture hand the moment he opens it, so the role
+    assignment cannot answer "is that hand open now". This remembers which hand
+    was making the pose - by the model's label, and by where it was - and says
+    whether that hand has opened. A hand somewhere else is never it, so the other
+    hand turning the camera cannot drop the web by accident.
+    """
+
+    def __init__(self, reach: float = 0.15):
+        self.label = ""
+        self.centre = None
+        self.reach = float(reach)
+
+    def hold(self, hand) -> None:
+        self.label = hand.label or ""
+        self.centre = hand.palm
+
+    def clear(self) -> None:
+        self.label = ""
+        self.centre = None
+
+    @property
+    def following(self) -> bool:
+        return bool(self.label) or self.centre is not None
+
+    def find(self, hands):
+        """The hand it is following, or None when that hand is not in view.
+
+        Nearest first, then the label as a tie-breaker, and never a hand further
+        away than `reach`: the model can label both hands the same, and a label
+        on its own would hand it the wrong one.
+        """
+        if not hands:
+            return None
+        if self.centre is None:
+            for hand in hands:
+                if not self.label or hand.label == self.label:
+                    return hand
+            return None
+        scored = []
+        for hand in hands:
+            d = math.hypot(hand.palm[0] - self.centre[0],
+                           hand.palm[1] - self.centre[1])
+            scored.append((d, 0 if (self.label and hand.label == self.label) else 1, hand))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        d, _penalty, hand = scored[0]
+        if d > self.reach:
+            return None
+        return hand
+
+    def is_open_now(self, hands) -> bool:
+        hand = self.find(hands)
+        return bool(hand is not None and hand.verdict.is_open)
+
+
+class SwipeDown:
+    """A fast drop of the hand: one dive per swipe, however long he holds it.
+
+    It is fed the middle of his palm, in frame coordinates, once per frame. A
+    drop of DIVE_SWIPE_SHARE of the frame height inside DIVE_SWIPE_WINDOW_S is a
+    swipe; drifting the hand down slowly is not. After a swipe it stays quiet
+    until his hand has come back up (or the cooldown has passed and he has
+    stopped moving), so one drop can never press the key twice.
+    """
+
+    def __init__(self, share=DIVE_SWIPE_SHARE, window_s=DIVE_SWIPE_WINDOW_S,
+                 cooldown_s=DIVE_COOLDOWN_MS / 1000.0):
+        self.share = float(share)
+        self.window_s = max(0.02, float(window_s))
+        self.cooldown_s = max(0.0, float(cooldown_s))
+        self._samples = []
+        self._armed = True
+        self._free_at = 0.0
+        self._fire_y = 0.0
+
+    def reset(self) -> None:
+        self._samples = []
+        self._armed = True
+        self._free_at = 0.0
+
+    def update(self, centre, now: float) -> bool:
+        """centre is (x, y) in 0..1 of the frame, or None when there is no hand."""
+        if centre is None:
+            self._samples = []
+            self._armed = True
+            return False
+        y = float(centre[1])
+        self._samples.append((now, y))
+        while len(self._samples) > 1 and now - self._samples[0][0] > self.window_s:
+            self._samples.pop(0)
+        if not self._armed:
+            # his hand has to come back up before another drop can count, so one
+            # long fall through the air is one dive, not a stream of them
+            if y <= self._fire_y - self.share * 0.35:
+                self._armed = True
+            return False
+        if now < self._free_at:
+            return False
+        top = self._samples[0][1]
+        if y - top >= self.share:       # y grows downwards
+            self._armed = False
+            self._free_at = now + self.cooldown_s
+            self._fire_y = y
+            return True
+        return False
 
 
 class FistReleaseGuard:
@@ -1940,6 +2191,142 @@ def infer_size_for(frame_w: int, frame_h: int,
     return max(1, int(round(frame_w * scale))), max(1, int(round(frame_h * scale)))
 
 
+def read_hands(result, infer_w: int, infer_h: int, palm_baseline: PalmBaseline,
+               flat_test=None):
+    """One model result -> the hands, each with the shape it is making.
+
+    An open hand wears three meanings: held level it is the wall crawl, pushed
+    at the camera it is the walk, and anywhere else it is just a hand, free to
+    turn the view.
+    """
+    if flat_test is None:
+        flat_test = lambda pts3: palm_is_flat(palm_normal(pts3))
+    hands = []
+    sizes, forwards = [], []
+    for index, landmarks in enumerate(result.hand_landmarks):
+        label = ""
+        try:
+            label = result.handedness[index][0].category_name or ""
+        except (IndexError, AttributeError, TypeError):
+            label = ""
+        pts3 = landmarks_to_points3(landmarks, infer_w, infer_h)
+        pts = pts3[:, :2]
+        verdict = classify(pts, frame_width=infer_w)
+        centre = palm_centre(pts, infer_w, infer_h)
+        shape = verdict.shape
+        forward = False
+        if shape == SHAPE_OPEN:
+            if flat_test(pts3):
+                shape = SHAPE_CRAWL
+            elif near_edge(centre):
+                # on its way out of the frame, which makes it read bigger, not
+                # further forward: never the walk
+                shape = SHAPE_OTHER
+            else:
+                forward = palm_baseline.is_forward(verdict.palm_px)
+                shape = SHAPE_WALK if forward else SHAPE_OTHER
+        # only an open hand says how big an open hand looks. A fist reads
+        # smaller, and letting that into the history would make the hand opening
+        # out of it look pushed forward - which is the walk key.
+        sizes.append(verdict.palm_px if verdict.shape == SHAPE_OPEN else 0.0)
+        forwards.append(forward)
+        hands.append(Hand(pts, label, verdict, centre, shape))
+    palm_baseline.update(sizes, forwards)
+    return hands
+
+
+class FrameGestures:
+    """One frame's worth of reading, turned into what to press and what to let go.
+
+    This is the whole per-frame wiring in one place, so it can be driven from
+    recorded landmarks in a test without a camera or a model: what each hand is
+    shaped for, which hand owns the keys, and the two things that are moments
+    rather than shapes - letting the web go and the dive.
+    """
+
+    def __init__(self):
+        self.fist_latch = Latch(FIST_FRAMES)
+        self.walk_latch = Latch(WALK_FRAMES)
+        self.crawl_latch = Latch(CRAWL_FRAMES)
+        self.palm_baseline = PalmBaseline()
+        self.fist_release = FistReleaseGuard()
+        self.swipe = SwipeDown()
+        self.swing_hand = SwingHand()
+        self.still = PalmStill()
+        self.walk_block_until = 0.0
+        self.dive_block_until = 0.0
+        self.was_held = False
+        self.hands = []
+
+    def reset(self) -> None:
+        self.fist_latch.reset()
+        self.walk_latch.reset()
+        self.crawl_latch.reset()
+        self.swipe.reset()
+        self.swing_hand.clear()
+        self.still.reset()
+
+    def decide(self, hands, machine, swap: bool, look_wanted: bool, now: float) -> dict:
+        self.hands = hands
+        # a palm that is moving is turning the camera, not crawling: the crawl
+        # only takes the keys once the hand has held its position
+        for hand in hands:
+            key = hand.label or "?"
+            if hand.shape == SHAPE_CRAWL:
+                if not self.still.update(key, hand.palm):
+                    hand.shape = SHAPE_OTHER
+            else:
+                self.still.reset(key)
+        gesture, look_hand = assign_roles(hands, swap, look_wanted)
+        verdict = gesture.verdict if gesture is not None else HandVerdict()
+        pose = gesture is not None and gesture.shape == SHAPE_POSE
+        if pose:
+            # remember which hand is holding the swing while it is still a pose
+            self.swing_hand.hold(gesture)
+        fist = self.fist_latch.update(gesture is not None and gesture.shape == SHAPE_FIST)
+
+        # a fast drop of an open hand is the dive. Any open hand counts: a hand
+        # that is not making a gesture is the one turning the view, and it still
+        # has to be able to dive.
+        open_palm = None
+        for hand in hands:
+            if hand.verdict.is_open:
+                open_palm = hand.palm
+                break
+        dive = self.swipe.update(open_palm, now)
+        if dive:
+            self.walk_block_until = now + DIVE_WALK_QUIET_S
+
+        # the walk is off while the hand is still falling out of a dive: a hand
+        # leaving the frame reads bigger, and that is not him walking forward
+        walk_allowed = self.fist_release.update(fist, now) and now >= self.walk_block_until
+        walk = self.walk_latch.update(gesture is not None and gesture.shape == SHAPE_WALK
+                                      and walk_allowed)
+        crawl = self.crawl_latch.update(gesture is not None and gesture.shape == SHAPE_CRAWL
+                                        and walk_allowed)
+
+        # spreading the fingers while swinging drops the web on this frame. It is
+        # read from the hand that is holding the swing, not from the gesture
+        # hand: the moment he opens it, it stops being the gesture hand at all.
+        release = machine.held and self.swing_hand.is_open_now(hands)
+        if release:
+            # the hand that let the web go is about to fall: that fall is not a dive
+            self.dive_block_until = now + DIVE_AFTER_SWING_S
+
+        if self.was_held and not machine.held:
+            # the swing is over: forget that hand, and let the hand fall without
+            # that fall being read as a dive
+            self.swing_hand.clear()
+            self.swipe.reset()
+            self.dive_block_until = now + DIVE_AFTER_SWING_S
+        self.was_held = machine.held
+        if now < self.dive_block_until:
+            dive = False
+
+        return dict(gesture=gesture, look_hand=look_hand, verdict=verdict, pose=pose,
+                    fist=fist, walk=walk, crawl=crawl, release=release, dive=dive)
+
+
 class SharedState:
     """What the preview draws; written by the inference thread."""
 
@@ -1953,7 +2340,9 @@ class SharedState:
         self.cooldown_s = COOLDOWN_MS / 1000.0
         self.swing_held = False
         self.walking = False
+        self.crawling = False
         self.jumping = False
+        self.gesture_shape = ""
         self.swing_hold_s = 0.0
         self.last_fire_at = -1e9
         self.combo = 0
@@ -2022,14 +2411,17 @@ def perf_lines(perf, slow_frames: int = 0) -> list:
 
 
 def route_gestures(machine: GestureStateMachine, router: KeyRouter, *,
-                   pose: bool, fist: bool, walk: bool, focused: bool,
-                   now: float) -> bool:
+                   pose: bool, fist: bool, walk: bool, crawl: bool = False,
+                   release: bool = False, dive: bool = False,
+                   focused: bool = True, now: float) -> bool:
     """One frame's worth of decision. Returns True on the frame a swing starts.
 
-    The three gestures are told apart by shape, and the order here is the whole
-    point of it: a closed fist is never a swing, walking is off while the swing
-    is held or a fist is closed, and a hand that is not in front of the game
-    lets go of everything instead of leaving a key down in another window.
+    Every gesture is told apart by shape, and the order here is the whole point
+    of it: a closed fist is never a swing, the walk key is off while the swing is
+    held or a fist is closed, opening the hand out of the pose lets the swing go
+    on that frame instead of three frames later, a fast drop of the hand dives
+    only when no swing or fist is using the hand, and a hand that is not in front
+    of the game lets go of everything instead of leaving a key down elsewhere.
     """
     if not focused:
         if machine.held or machine.confirm_count:
@@ -2038,9 +2430,13 @@ def route_gestures(machine: GestureStateMachine, router: KeyRouter, *,
         return False
 
     pose = pose and not fist          # a fist is never read as a swing
+    if release and machine.held:
+        machine.release(now)          # he opened his hand: the web lets go now
     fired = machine.update(pose, now)
-    router.request(walk=walk and not fist and not machine.held,
-                   fist=fist, swing=machine.held, fire=fired)
+    busy = fist or machine.held
+    router.request(walk=(walk or crawl) and not busy and not dive,
+                   fist=fist, swing=machine.held, fire=fired,
+                   dive=dive and not busy)
     return fired
 
 
@@ -2077,10 +2473,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
     last_tune = time.monotonic()
     fast_checks = 0
     slow_checks = 0
-    fist_latch = Latch(FIST_FRAMES)
-    walk_latch = Latch(WALK_FRAMES)
-    palm_baseline = PalmBaseline()
-    fist_release = FistReleaseGuard()
+    frame_gestures = FrameGestures()
 
     while not stop.is_set():
         landmarker = holder.ensure()
@@ -2098,8 +2491,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
                 # can no longer see
                 machine.reset(stalled)
                 router.request()
-                fist_latch.reset()
-                walk_latch.reset()
+                frame_gestures.reset()
                 look.set_palm(None, stalled)
             continue
         last_seq = seq
@@ -2116,8 +2508,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
                 # not fire the instant he presses F9 a second time
                 machine.reset(now)
                 router.request()
-                fist_latch.reset()
-                walk_latch.reset()
+                frame_gestures.reset()
                 look.disable()
                 look_was_on = False
                 was_paused = True
@@ -2148,8 +2539,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             # nothing can fire and nothing is drawn: skip the model entirely
             machine.reset(now)
             router.request()
-            fist_latch.reset()
-            walk_latch.reset()
+            frame_gestures.reset()
             look.set_palm(None, now)     # a stale hand must not keep turning the view
             with shared.lock:
                 shared.machine_state = machine.state
@@ -2181,39 +2571,17 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         infer_ms = (time.monotonic() - t0) * 1000.0
         prep_ms = (t0 - t_prep) * 1000.0
 
-        hands = []
-        sizes, forwards = [], []
-        for index, landmarks in enumerate(result.hand_landmarks):
-            label = ""
-            try:
-                label = result.handedness[index][0].category_name or ""
-            except (IndexError, AttributeError, TypeError):
-                label = ""
-            pts = landmarks_to_points(landmarks, infer_w, infer_h)
-            verdict = classify(pts, frame_width=infer_w)
-            shape = verdict.shape
-            forward = False
-            if shape == SHAPE_OPEN:
-                # an open hand is the walking gesture only when it is held out
-                # towards the camera; otherwise it is just a hand, free to look
-                forward = palm_baseline.is_forward(verdict.palm_px)
-                shape = SHAPE_WALK if forward else SHAPE_OTHER
-            # only an open hand says how big an open hand looks. A fist reads
-            # smaller, and letting that into the history would make the hand
-            # opening out of it look pushed forward - which is the walk key.
-            sizes.append(verdict.palm_px if verdict.shape == SHAPE_OPEN else 0.0)
-            forwards.append(forward)
-            hands.append(Hand(pts, label, verdict,
-                              palm_centre(pts, infer_w, infer_h), shape))
-        palm_baseline.update(sizes, forwards)
-
-        gesture, look_hand = assign_roles(hands, swap_handedness, look_on)
-        verdict = gesture.verdict if gesture is not None else HandVerdict()
-        pose = gesture is not None and gesture.shape == SHAPE_POSE
-        fist = fist_latch.update(gesture is not None and gesture.shape == SHAPE_FIST)
-        walk_allowed = fist_release.update(fist, now)
-        walk = walk_latch.update(gesture is not None and gesture.shape == SHAPE_WALK
-                                 and walk_allowed)
+        hands = read_hands(result, infer_w, infer_h, frame_gestures.palm_baseline)
+        decision = frame_gestures.decide(hands, machine, swap_handedness, look_on, now)
+        gesture = decision["gesture"]
+        look_hand = decision["look_hand"]
+        verdict = decision["verdict"]
+        pose = decision["pose"]
+        fist = decision["fist"]
+        walk = decision["walk"]
+        crawl = decision["crawl"]
+        release = decision["release"]
+        dive = decision["dive"]
 
         if require_focus and pose and now - last_focus_check >= FOCUS_FRESH_MS / 1000.0:
             # about to act on it: spend the one call that matters on a fresh check,
@@ -2222,6 +2590,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             last_focus_check = now
 
         fired = route_gestures(machine, router, pose=pose, fist=fist, walk=walk,
+                               crawl=crawl, release=release, dive=dive,
                                focused=focused, now=now)
 
         if fired:
@@ -2297,8 +2666,10 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             shared.cooldown_left = machine.cooldown_left(now2)
             shared.cooldown_s = machine.cooldown_s
             shared.swing_held = machine.held
-            shared.walking = walk
+            shared.walking = walk or crawl
+            shared.crawling = crawl
             shared.jumping = fist
+            shared.gesture_shape = gesture.shape if gesture is not None else ""
             shared.swing_hold_s = machine.hold_for(now2)
             shared.look_calibrating = look.learning
             shared.last_fire_at = machine.last_fire_at
@@ -2348,7 +2719,7 @@ def make_window_topmost(title: str):
 
 
 def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, paused,
-                hold_s=0.0, walking=False, jumping=False):
+                hold_s=0.0, walking=False, jumping=False, crawling=False):
     """The single line of state text shown at the top of the preview."""
     if paused:
         return "PAUSED - F9 TO RESUME", (0, 165, 255)
@@ -2363,12 +2734,33 @@ def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, pa
     if jumping:
         return "JUMPING - OPEN YOUR HAND TO LAND", (0, 200, 255)
     if walking:
-        return "WALKING", (0, 255, 120)
+        return ("CRAWLING" if crawling else "WALKING"), (0, 255, 120)
     if verdict.is_web_shooter:
         return "WEB SHOOTER - SWINGING", (0, 255, 0)
     if verdict.hand_present:
         return "HAND OK - SHOW WEB SHOOTER", (0, 220, 255)
     return "READY - NO HAND", (200, 200, 200)
+
+
+SHAPE_WORDS = {
+    SHAPE_POSE: "SEES: SWING POSE",
+    SHAPE_FIST: "SEES: CLOSED FIST",
+    SHAPE_CRAWL: "SEES: FLAT PALM",
+    SHAPE_WALK: "SEES: HAND PUSHED FORWARD",
+    SHAPE_OPEN: "SEES: OPEN HAND",
+    SHAPE_OTHER: "SEES: HAND, NO GESTURE",
+}
+
+
+def sees_label(shape) -> tuple:
+    """What the tool thinks it is looking at - for when nothing fires.
+
+    Not a setting and not a number: one line saying which gesture it has read,
+    so a missed jump has a reason on screen instead of a guess.
+    """
+    if not shape:
+        return "SEES: NO HAND", (150, 150, 150)
+    return SHAPE_WORDS.get(shape, "SEES: HAND, NO GESTURE"), (0, 220, 255)
 
 
 def look_label(look_on, suspended, hand_present, learning=False):
@@ -2731,7 +3123,9 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
         cooldown_s = shared.cooldown_s
         swing_hold_s = shared.swing_hold_s
         walking = shared.walking
+        crawling = shared.crawling
         jumping = shared.jumping
+        gesture_shape = shared.gesture_shape
         combo = shared.combo
         session_swings = shared.session_swings
         error = shared.error
@@ -2767,13 +3161,17 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1)
 
     label, colour = state_label(verdict, machine_state, cooldown_left, last_fire_at,
-                                focused, paused, swing_hold_s, walking, jumping)
+                                focused, paused, swing_hold_s, walking, jumping,
+                                crawling)
     cv2.rectangle(frame, (0, 0), (w, 46), (0, 0, 0), -1)
     cv2.putText(frame, label, (10, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.75, colour, 2)
 
     look_text, look_colour = look_label(look_on, look_suspended, look_hand,
                                         look_calibrating)
     cv2.putText(frame, look_text, (10, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.5, look_colour, 1)
+
+    sees_text, sees_colour = sees_label(gesture_shape)
+    cv2.putText(frame, sees_text, (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.5, sees_colour, 1)
 
     if verdict.fingers:
         txt = "  ".join(f"{n[0].upper()}:{verdict.fingers[n][0][:3]}"
@@ -3028,8 +3426,9 @@ def main(argv=None) -> int:
     if sound is not None:      # muted or not, F6 is the key that changes it
         keys_help = "F6 sound on/off   " + keys_help
     print(f"[webswing] running.  {keys_help}")
-    print(f"[webswing] open hand forward = {KEY_WALK!r}   closed fist = {KEY_JUMP!r}   "
-          f"index+pinky = {KEY_JUMP!r} then {KEY_SWING!r} held")
+    print(f"[webswing] open hand forward or flat palm = {KEY_WALK!r}   closed fist = "
+          f"{KEY_JUMP!r}   index+pinky = {KEY_JUMP!r} then {KEY_SWING!r} held   "
+          f"fast hand drop = {KEY_DIVE!r}")
     print(f"[webswing] hand camera look: {'on' if look_start else 'off'}"
           + (" - watching how you move for a moment" if look_start else ""))
     if not require_focus:

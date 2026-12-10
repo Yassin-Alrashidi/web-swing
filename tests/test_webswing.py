@@ -2750,6 +2750,461 @@ class TestPalmBaseline(unittest.TestCase):
                          "a hand held forward at startup must not fire on the first frame")
 
 
+# ---------------------------------------------------------------------------
+# the four additions: release the web, dive, wall crawl, and the "sees" line
+# ---------------------------------------------------------------------------
+
+class TestPalmOrientation(unittest.TestCase):
+    """A flat palm is the wall crawl; a palm at the camera is not."""
+
+    @staticmethod
+    def hand(palm_normal):
+        """A hand whose palm faces `palm_normal`, in pixels."""
+        pts = np.zeros((21, 3), dtype=float)
+        pts[ws.WRIST] = (100.0, 100.0, 0.0)
+        if abs(palm_normal[1]) > abs(palm_normal[2]):
+            # palm facing the floor: the knuckles are level and reach away
+            pts[ws.INDEX_MCP] = (70.0, 100.0, -40.0)
+            pts[ws.PINKY_MCP] = (130.0, 100.0, -40.0)
+        else:
+            # palm facing the camera: the knuckles are side by side, same depth
+            pts[ws.INDEX_MCP] = (80.0, 60.0, 0.0)
+            pts[ws.PINKY_MCP] = (140.0, 70.0, 0.0)
+        return pts
+
+    def test_a_palm_facing_the_floor_reads_flat(self):
+        pts = self.hand((0.0, 1.0, 0.0))
+        self.assertTrue(ws.palm_is_flat(ws.palm_normal(pts)))
+
+    def test_a_palm_facing_the_camera_does_not(self):
+        pts = self.hand((0.0, 0.0, 1.0))
+        self.assertFalse(ws.palm_is_flat(ws.palm_normal(pts)),
+                         "a hand held up at the camera must not be a wall crawl")
+
+    def test_an_edge_on_hand_is_not_flat_either(self):
+        pts = np.zeros((21, 3), dtype=float)
+        pts[ws.WRIST] = (100.0, 100.0, 0.0)
+        pts[ws.INDEX_MCP] = (100.0, 100.0, 0.0)     # degenerate: no plane at all
+        pts[ws.PINKY_MCP] = (100.0, 100.0, 0.0)
+        self.assertFalse(ws.palm_is_flat(ws.palm_normal(pts)))
+
+
+class TestSwipeDown(unittest.TestCase):
+    """One dive per drop of the hand, never a stream of them."""
+
+    def feed(self, swipe, ys, dt=0.03, start=0.0):
+        out = []
+        for i, y in enumerate(ys):
+            out.append(swipe.update((0.5, y), start + i * dt))
+        return out
+
+    def test_a_fast_drop_is_one_dive(self):
+        swipe = ws.SwipeDown(share=0.20, window_s=0.22, cooldown_s=0.8)
+        fired = self.feed(swipe, [0.30, 0.33, 0.38, 0.46, 0.55, 0.62, 0.68, 0.72])
+        self.assertEqual(sum(fired), 1, "a drop must press the dive key exactly once")
+
+    def test_a_slow_drift_down_is_not_a_dive(self):
+        swipe = ws.SwipeDown(share=0.20, window_s=0.22, cooldown_s=0.8)
+        fired = self.feed(swipe, [0.30 + i * 0.004 for i in range(30)])
+        self.assertFalse(any(fired), "lowering the hand slowly is not a swipe")
+
+    def test_the_next_drop_counts_only_after_the_hand_comes_back_up(self):
+        swipe = ws.SwipeDown(share=0.20, window_s=0.22, cooldown_s=0.0)
+        self.assertEqual(sum(self.feed(swipe, [0.30, 0.34, 0.40, 0.48, 0.56])), 1)
+        # still falling, straight through the cooldown: no second dive
+        self.assertEqual(sum(self.feed(swipe, [0.62, 0.68, 0.74, 0.80], start=0.6)), 0)
+        # his hand comes back up, then drops again: that is a new dive
+        self.assertEqual(sum(self.feed(swipe, [0.60, 0.45, 0.40], start=1.2)), 0)
+        self.assertEqual(sum(self.feed(swipe, [0.40, 0.48, 0.56, 0.64], start=1.4)), 1)
+
+
+class TestTheFourAdditions(unittest.TestCase):
+    """Each addition against the scheme that was already working."""
+
+    def make(self):
+        backend = KeyLog()
+        router = ws.KeyRouter(backend, tap_ms=20, delay_ms=60)
+        router.start()
+        self.addCleanup(router.stop)
+        return backend, router
+
+    def wait_for(self, predicate, timeout=2.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def test_spreading_the_fingers_lets_the_web_go_on_that_frame(self):
+        machine = ws.GestureStateMachine(release_frames=30, rearm_frames=30)
+        backend, router = self.make()
+        ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.0)
+        ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.04)
+        self.assertTrue(self.wait_for(lambda: ws.KEY_SWING in backend.keys_down()))
+        # he opens his hand: the swing goes now, not thirty frames from now
+        ws.route_gestures(machine, router, pose=False, fist=False, walk=False,
+                          release=True, now=0.10)
+        self.assertFalse(machine.held, "the swing must be let go on the frame he opens")
+        self.assertTrue(self.wait_for(lambda: ws.KEY_SWING not in backend.keys_down()))
+        self.assertNotIn(ws.KEY_WALK, backend.keys_down(),
+                         "opening the hand to drop the web must not start a walk")
+
+    def test_a_dive_never_disturbs_a_swing_or_a_fist(self):
+        machine = ws.GestureStateMachine()
+        backend, router = self.make()
+        ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.0)
+        ws.route_gestures(machine, router, pose=True, fist=False, walk=False, now=0.04)
+        ws.route_gestures(machine, router, pose=True, fist=False, walk=False, dive=True,
+                          now=0.08)
+        self.assertTrue(self.wait_for(lambda: ws.KEY_SWING in backend.keys_down()))
+        self.assertNotIn(ws.KEY_DIVE, backend.keys_down(),
+                         "a dive must not fire while the swing pose is held")
+        self.assertNotIn((ws.KEY_DIVE, "down"), backend.sequence())
+
+    def test_a_dive_presses_and_releases_the_dive_key(self):
+        backend, router = self.make()
+        router.request(dive=True)
+        self.assertTrue(self.wait_for(lambda: (ws.KEY_DIVE, "down") in backend.sequence()))
+        self.assertTrue(self.wait_for(lambda: ws.KEY_DIVE not in backend.keys_down()),
+                        "the dive key must come straight back up")
+        self.assertEqual(backend.sequence().count((ws.KEY_DIVE, "down")), 1)
+
+    def test_the_walk_is_off_while_a_dive_is_going_out(self):
+        machine = ws.GestureStateMachine()
+        backend, router = self.make()
+        ws.route_gestures(machine, router, pose=False, fist=False, walk=True, dive=True,
+                          now=0.0)
+        time.sleep(0.05)
+        self.assertNotIn(ws.KEY_WALK, backend.keys_down(),
+                         "the frame of a dive must not also hold the walk key")
+
+    def test_a_flat_palm_holds_the_walk_key_like_a_hand_pushed_forward(self):
+        machine = ws.GestureStateMachine()
+        backend, router = self.make()
+        ws.route_gestures(machine, router, pose=False, fist=False, walk=False,
+                          crawl=True, now=0.0)
+        self.assertTrue(self.wait_for(lambda: ws.KEY_WALK in backend.keys_down()),
+                        "the wall crawl has to move him: the game crawls by moving")
+        ws.route_gestures(machine, router, pose=False, fist=False, walk=False,
+                          crawl=False, now=0.1)
+        self.assertTrue(self.wait_for(lambda: ws.KEY_WALK not in backend.keys_down()))
+
+    def test_a_crawl_hand_is_the_gesture_hand_not_the_look_hand(self):
+        hand = make_hand("Right", shape=ws.SHAPE_CRAWL)
+        gesture, look = ws.assign_roles([hand], swap=True, look_wanted=True)
+        self.assertIs(gesture, hand)
+        self.assertIsNone(look)
+
+    def test_the_sees_line_names_every_gesture_without_a_number(self):
+        for shape in (ws.SHAPE_POSE, ws.SHAPE_FIST, ws.SHAPE_CRAWL, ws.SHAPE_WALK,
+                      ws.SHAPE_OPEN, ws.SHAPE_OTHER, ""):
+            text, colour = ws.sees_label(shape)
+            self.assertTrue(text.startswith("SEES:"), text)
+            self.assertFalse(re.search(r"\d", text), text)
+        self.assertEqual(ws.sees_label(ws.SHAPE_CRAWL)[0], "SEES: FLAT PALM")
+        self.assertEqual(ws.sees_label(ws.SHAPE_POSE)[0], "SEES: SWING POSE")
+
+    def test_the_state_line_says_crawling_for_a_flat_palm(self):
+        text, colour = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.ARMED,
+                                      0.0, -1e9, True, False, 0.0, True, False, True)
+        self.assertEqual(text, "CRAWLING")
+        text, colour = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.ARMED,
+                                      0.0, -1e9, True, False, 0.0, True, False, False)
+        self.assertEqual(text, "WALKING")
+
+    def test_the_dive_key_is_a_key_the_game_knows(self):
+        self.assertEqual(ws.KEY_DIVE, "x")
+        self.assertIn(ws.KEY_DIVE, ws.SCANCODES)
+        self.assertNotEqual(ws.KEY_DIVE, ws.KEY_WALK)
+        self.assertNotEqual(ws.KEY_DIVE, ws.KEY_JUMP)
+        self.assertNotEqual(ws.KEY_DIVE, ws.KEY_SWING)
+
+
+class RecordingRouter:
+    """Stands in for the key router: records what the frame loop asked for."""
+
+    def __init__(self):
+        self.calls = []
+
+    def request(self, **kw):
+        self.calls.append(kw)
+
+    def last(self):
+        return self.calls[-1] if self.calls else {}
+
+
+class TestTheReleaseRegression(unittest.TestCase):
+    """The bug that shipped in 1.8, driven through the real per-frame wiring.
+
+    The release used to be read from the role-assigned verdict, and the frame he
+    opens his hand the hand stops being a gesture hand at all: that verdict is
+    empty, so the web never let go. These frames come from recorded landmarks
+    (the real OPEN_PALM and HORNS_PHOTO captures), through read_hands and
+    FrameGestures.decide, which is exactly what the camera loop runs.
+    """
+
+    @staticmethod
+    def result(*hands):
+        """(fixture name, label, dx, dy) -> something shaped like a model result."""
+        landmarks, categories = [], []
+        for name, label, dx, dy in hands:
+            rec = fx.__dict__[name]
+            landmarks.append([type("LM", (), {"x": x + dx, "y": y + dy, "z": 0.0})()
+                              for x, y in rec["landmarks"]])
+            categories.append([type("Cat", (), {"category_name": label})()])
+        return type("Result", (), {"hand_landmarks": landmarks,
+                                   "handedness": categories})()
+
+    def frame(self, fg, machine, router, now, *hands):
+        hands_read = ws.read_hands(self.result(*hands), 320, 240, fg.palm_baseline)
+        decision = fg.decide(hands_read, machine, True, True, now)
+        ws.route_gestures(machine, router, pose=decision["pose"], fist=decision["fist"],
+                          walk=decision["walk"], crawl=decision["crawl"],
+                          release=decision["release"], dive=decision["dive"],
+                          focused=True, now=now)
+        return decision
+
+    def swing_first(self, fg, machine, router):
+        t = 0.0
+        for _ in range(4):
+            t += 0.033
+            self.frame(fg, machine, router, t, ("HORNS_PHOTO", "Right", 0.0, 0.0))
+        self.assertTrue(machine.held, "the pose has to be holding before anything is released")
+        return t
+
+    def test_opening_the_pose_hand_releases_the_web(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = self.swing_first(fg, machine, router)
+        t += 0.033
+        decision = self.frame(fg, machine, router, t,
+                              ("OPEN_PALM", "Right", 0.0, 0.0))
+        self.assertTrue(decision["release"],
+                        "opening the hand that holds the swing must let the web go, "
+                        "even though that hand is no longer the gesture hand")
+        self.assertFalse(machine.held)
+        self.assertFalse(decision["walk"], "and it must not start a walk")
+
+    def test_the_other_hand_opening_does_not_release_the_web(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = self.swing_first(fg, machine, router)
+        t += 0.033
+        decision = self.frame(fg, machine, router, t,
+                              ("HORNS_PHOTO", "Right", 0.0, 0.0),
+                              ("OPEN_PALM", "Left", 0.45, 0.0))
+        self.assertFalse(decision["release"],
+                         "the hand turning the camera must not drop the web")
+        self.assertTrue(machine.held)
+
+    def test_the_hand_falling_after_the_release_is_not_a_dive(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = self.swing_first(fg, machine, router)
+        # he opens the hand and it drops away fast: that is letting go of a
+        # swing, not a dive
+        for step in range(6):
+            t += 0.033
+            decision = self.frame(fg, machine, router, t,
+                                  ("OPEN_PALM", "Right", 0.0, 0.10 * step))
+            self.assertFalse(decision["dive"],
+                             "the hand falling out of a swing must not press dive")
+
+    def test_a_drop_well_after_the_swing_is_still_a_dive(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = self.swing_first(fg, machine, router)
+        t += 0.033
+        self.frame(fg, machine, router, t, ("OPEN_PALM", "Right", 0.0, 0.0))
+        t += 0.033
+        self.frame(fg, machine, router, t, ("OPEN_PALM", "Right", 0.0, 0.0))
+        t += ws.DIVE_AFTER_SWING_S + 0.1        # the quiet window has passed
+        dived = False
+        for step in range(6):
+            t += 0.033
+            decision = self.frame(fg, machine, router, t,
+                                  ("OPEN_PALM", "Right", 0.0, 0.10 * step))
+            dived = dived or decision["dive"]
+        self.assertTrue(dived, "a fresh drop later on must still dive")
+
+
+class TestTheCrawlMustNotStealTheCamera(unittest.TestCase):
+    """The crawl took the camera hand and pressed W on a palm he was only
+    moving. A flat palm is now a nearly-still, nearly-level hand, and it never
+    costs him the hand that turns the view."""
+
+    def test_a_tilted_palm_is_not_flat(self):
+        for normal, expected in (((0.0, 0.65, 0.76), False),
+                                 ((0.0, 0.75, 0.66), False),
+                                 ((0.0, 0.90, 0.44), True),
+                                 ((0.0, 1.00, 0.05), True),
+                                 ((0.0, -0.90, 0.44), True)):
+            self.assertEqual(ws.palm_is_flat(normal), expected, normal)
+
+    def test_the_open_palm_capture_is_not_flat_until_it_is_really_turned(self):
+        import numpy as np
+        rec = fx.OPEN_PALM
+        pts = np.array([[x * 320.0, y * 240.0] for x, y in rec["landmarks"]])
+        for degrees in (0, 15, 30, 45):
+            rad = np.radians(degrees)
+            # tilt the whole hand about the horizontal axis
+            y = pts[:, 1] * np.cos(rad)
+            z = pts[:, 1] * np.sin(rad)
+            pts3 = np.column_stack([pts[:, 0], y, z])
+            self.assertFalse(ws.palm_is_flat(ws.palm_normal(pts3)),
+                             "a hand tilted %d degrees is not a flat palm" % degrees)
+
+    def test_stillness_needs_the_hand_to_hold_its_place(self):
+        still = ws.PalmStill(frames=4, share=0.025)
+        self.assertFalse(still.update("Right", (0.5, 0.5)))
+        self.assertFalse(still.update("Right", (0.5, 0.5)))
+        self.assertFalse(still.update("Right", (0.5, 0.5)))
+        self.assertTrue(still.update("Right", (0.5, 0.5)),
+                        "a hand held still has to count as still")
+        still.reset()
+        for i in range(6):
+            self.assertFalse(still.update("Right", (0.4 + i * 0.02, 0.5)),
+                             "a hand sweeping sideways is not holding still")
+
+    def test_two_hands_in_view_do_not_confuse_stillness(self):
+        still = ws.PalmStill(frames=3, share=0.025)
+        still.update("Right", (0.5, 0.5))
+        still.update("Left", (0.1, 0.5))
+        still.update("Right", (0.5, 0.5))
+        still.update("Left", (0.1, 0.5))
+        self.assertTrue(still.update("Right", (0.5, 0.5)))
+        self.assertTrue(still.update("Left", (0.1, 0.5)))
+
+    def test_the_hand_that_lost_the_keys_still_turns_the_camera(self):
+        pose = make_hand("Right", shape=ws.SHAPE_POSE)
+        crawl = make_hand("Left", shape=ws.SHAPE_CRAWL, palm=(0.2, 0.5))
+        gesture, look = ws.assign_roles([pose, crawl], swap=True, look_wanted=True)
+        self.assertIs(gesture, pose)
+        self.assertIs(look, crawl,
+                      "the swing is held by one hand: the other one has to keep "
+                      "turning the camera, whatever shape it is in")
+
+    def test_a_crawl_and_an_open_hand_both_leave_a_camera_hand(self):
+        crawl = make_hand("Right", shape=ws.SHAPE_CRAWL, palm=(0.6, 0.5))
+        other = make_hand("Left", shape=ws.SHAPE_OTHER, palm=(0.2, 0.5))
+        gesture, look = ws.assign_roles([crawl, other], swap=True, look_wanted=True)
+        self.assertIs(gesture, crawl)
+        self.assertIs(look, other)
+
+    def test_a_fist_never_turns_the_camera(self):
+        pose = make_hand("Right", shape=ws.SHAPE_POSE)
+        fist = make_hand("Left", shape=ws.SHAPE_FIST, palm=(0.2, 0.5))
+        gesture, look = ws.assign_roles([pose, fist], swap=True, look_wanted=True)
+        self.assertIsNone(look, "a closed fist is a fist, not a camera hand")
+
+
+class TestTheSwingHandTracker(unittest.TestCase):
+    """Which hand let the web go. The model can label both hands the same."""
+
+    def test_it_follows_the_near_hand_not_the_one_sharing_its_label(self):
+        pose = make_hand("Right", is_web=True, palm=(0.65, 0.5), shape=ws.SHAPE_POSE)
+        open_far = make_hand("Right", palm=(0.20, 0.5), shape=ws.SHAPE_OTHER)
+        tracker = ws.SwingHand()
+        tracker.hold(pose)
+        self.assertIs(tracker.find([open_far, pose]), pose,
+                      "a hand across the frame must not be mistaken for the one "
+                      "holding the swing, even with the same label")
+        self.assertFalse(tracker.is_open_now([open_far, pose]))
+
+    def test_it_finds_the_hand_where_it_left_it(self):
+        pose = make_hand("Right", is_web=True, palm=(0.65, 0.5), shape=ws.SHAPE_POSE)
+        opened = make_hand("Right", palm=(0.66, 0.5), shape=ws.SHAPE_OTHER)
+        opened.verdict.is_open = True          # he has opened that same hand
+        tracker = ws.SwingHand()
+        tracker.hold(pose)
+        self.assertTrue(tracker.is_open_now([opened]))
+
+    def test_nothing_far_away_counts(self):
+        pose = make_hand("Right", is_web=True, palm=(0.65, 0.5), shape=ws.SHAPE_POSE)
+        elsewhere = make_hand("Left", palm=(0.10, 0.9), shape=ws.SHAPE_OTHER)
+        tracker = ws.SwingHand()
+        tracker.hold(pose)
+        self.assertIsNone(tracker.find([elsewhere]))
+        self.assertFalse(tracker.is_open_now([elsewhere]))
+
+
+class TestTheCrawlThroughTheWiring(unittest.TestCase):
+    """The same bug, driven through read_hands and FrameGestures.decide."""
+
+    @staticmethod
+    def result(*hands):
+        landmarks, categories = [], []
+        for name, label, dx, dy in hands:
+            rec = fx.__dict__[name]
+            landmarks.append([type("LM", (), {"x": x + dx, "y": y + dy, "z": 0.0})()
+                              for x, y in rec["landmarks"]])
+            categories.append([type("Cat", (), {"category_name": label})()])
+        return type("Result", (), {"hand_landmarks": landmarks,
+                                   "handedness": categories})()
+
+    def frame(self, fg, machine, router, now, flat, *hands):
+        hands_read = ws.read_hands(self.result(*hands), 320, 240, fg.palm_baseline,
+                                   flat_test=(lambda pts3: flat))
+        decision = fg.decide(hands_read, machine, True, True, now)
+        ws.route_gestures(machine, router, pose=decision["pose"], fist=decision["fist"],
+                          walk=decision["walk"], crawl=decision["crawl"],
+                          release=decision["release"], dive=decision["dive"],
+                          focused=True, now=now)
+        return decision
+
+    def test_a_palm_moving_sideways_never_presses_the_walk_key(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        for step in range(10):
+            t += 0.033
+            decision = self.frame(fg, machine, router, t, True,
+                                  ("OPEN_PALM", "Right", 0.02 * step, 0.0))
+            self.assertFalse(decision["crawl"], "a moving palm is not a crawl")
+            self.assertFalse(decision["walk"], "and it must not hold the walk key")
+        self.assertFalse(any(c.get("walk") for c in router.calls),
+                         "the walk key was pressed for a hand that was only moving")
+
+    def test_a_palm_held_level_and_still_is_the_crawl(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        crawls = []
+        for _ in range(8):
+            t += 0.033
+            decision = self.frame(fg, machine, router, t, True,
+                                  ("OPEN_PALM", "Right", 0.0, 0.0))
+            crawls.append(decision["crawl"])
+        self.assertTrue(crawls[-1], "a hand held level and still is the wall crawl")
+        self.assertTrue(router.calls[-1].get("walk"),
+                        "and the crawl has to hold the walk key")
+
+    def test_the_swing_keeps_its_hand_and_the_other_one_still_looks(self):
+        machine = ws.GestureStateMachine()
+        fg = ws.FrameGestures()
+        router = RecordingRouter()
+        t = 0.0
+        for _ in range(4):
+            t += 0.033
+            self.frame(fg, machine, router, t, True,
+                       ("HORNS_PHOTO", "Right", 0.0, 0.0))
+        self.assertTrue(machine.held)
+        t += 0.033
+        decision = self.frame(fg, machine, router, t, True,
+                              ("HORNS_PHOTO", "Right", 0.0, 0.0),
+                              ("OPEN_PALM", "Left", 0.45, 0.0))
+        self.assertIsNotNone(decision["look_hand"],
+                             "the camera hand must not be stolen in the middle of a swing")
+        self.assertTrue(machine.held, "and the swing has to stay held")
+
+
 class TestCameraChoice(unittest.TestCase):
     """He should never have to find out which number his webcam is."""
 
