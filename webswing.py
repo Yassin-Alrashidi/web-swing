@@ -38,7 +38,7 @@ import numpy as np
 # CONFIG - every tunable number lives here
 # ---------------------------------------------------------------------------
 
-VERSION = "1.5"
+VERSION = "1.6"
 
 # --- camera ---
 CAMERA_INDEX = 0            # 0 = first webcam. Use --list-cameras to find another.
@@ -66,13 +66,20 @@ SWING_MAX_HOLD_MS = 20000       # safety cap: Shift can never stay down longer t
 
 # --- left hand: camera look (relative mouse, off until F7) ---
 CAMERA_LOOK_ON_START = False    # off by default: the tool is exactly the swing tool
-LOOK_DEAD_ZONE = 0.06           # fraction of the frame around the neutral point that does nothing
-LOOK_MAX_SPEED = 700.0          # mouse pixels per second at full deflection
-LOOK_CURVE = 1.6                # above 1 = finer control near the centre, like a stick
-LOOK_SMOOTHING = 0.45           # 0 = frozen, 1 = raw and jittery
-LOOK_MAX_STEP = 40              # hard cap on pixels moved in one frame
+LOOK_MODE = "stick"             # "stick" = hold your hand off centre and keep turning,
+                                # "direct" = the hand is a mouse: move it, the view moves
+LOOK_DEAD_ZONE = 0.035          # stick mode: the still circle around the neutral point
+LOOK_MAX_SPEED = 1400.0         # stick mode: mouse pixels per second at full deflection
+LOOK_CURVE = 1.0                # 1.0 = linear, above 1 = finer near the centre
+LOOK_GAIN = 1600.0              # direct mode: mouse pixels for a full frame width of hand travel
+LOOK_MOVE_DEAD_ZONE = 0.004     # direct mode: hand wobble smaller than this is ignored
+LOOK_DIRECT_SHARE = 0.45        # direct mode: how much of the pending move goes out per tick
+LOOK_SMOOTHING = 0.45           # 0 = frozen, 1 = raw and jittery (stick mode)
+LOOK_MAX_STEP = 120             # hard cap on pixels moved in one tick
 LOOK_INVERT_X = True            # a camera image is mirrored relative to you
 LOOK_INVERT_Y = False
+LOOK_HZ = 90                    # the look is injected on its own thread at this rate
+CURSOR_TOLERANCE = 3            # pointer drift in pixels that is not "he moved the mouse"
 LOOK_RECENTER_AFTER_S = 0.75    # hand out of view this long -> re-centre on return
 LOOK_CALIBRATE_MS = 400         # hold the look hand still this long and it becomes the neutral point
 LOOK_CALIBRATE_RADIUS = 0.035   # how still is still, as a fraction of the frame
@@ -85,6 +92,7 @@ COOLDOWN_MS = 600           # minimum gap between two swings
 RELEASE_MS = 120            # pose gone this long -> let go of the swing key
 REARM_MS = 250              # pose gone this long -> the next swing is allowed
 STALE_FRAME_RELEASE_S = 0.5 # no new frame this long -> treat the pose as gone
+SLOW_FRAME_MS = 150         # a frame slower than this gets a line in the console
 
 # --- gesture geometry (degrees / ratios) ---
 EXTENDED_MIN_ANGLE = 150.0  # finger counts as straight above this bend angle at the knuckle
@@ -96,6 +104,7 @@ MIN_PALM_FRACTION = 0.066   # ignore hands smaller than this fraction of the fra
 # --- focus guard ---
 REQUIRE_GAME_FOCUS = True   # only fire while the game window is in front
 FOCUS_CHECK_INTERVAL_MS = 150   # how often the foreground window is re-read
+FOCUS_FRESH_MS = 100        # ... and the fastest it is re-read while the pose is showing
 GAME_WINDOW_KEYWORDS = ("spiderman", "spider-man", "marvel's spider")
 
 # --- preview window ---
@@ -104,7 +113,8 @@ PREVIEW_SCALE = 1.0
 DRAW_LANDMARKS = True
 MIRROR_PREVIEW = True       # show the preview like a mirror
 FIRE_FLASH_MS = 260         # how long "FIRE" stays on screen
-UI_REFRESH_HZ = 30          # preview redraw rate while the window is visible
+UI_REFRESH_HZ = 20          # preview redraw rate while the window is visible
+BENCH_SECONDS = 8           # how long --bench measures for
 
 # --- hotkeys ---
 HOTKEY_TOGGLE_PREVIEW = "f8"
@@ -135,6 +145,10 @@ ASSET_DIR = os.path.join(BASE_DIR, "assets")
 MODEL_FILENAME = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
+MODEL_DELEGATE = "cpu"      # "cpu" always works. "gpu" is worth one try: if this
+                            # build cannot do it, the tool says so and carries on
+                            # with the CPU.
+
 
 # ---------------------------------------------------------------------------
 # Hand geometry
@@ -960,12 +974,25 @@ def assign_roles(hands, swap: bool = SWAP_HANDEDNESS, look_wanted: bool = False)
 
 
 class CameraLook:
-    """Relative mouse look from a hand position: dead zone, joystick curve, smoothing.
+    """Turns his left hand into mouse motion. Pure math: no threads, no I/O.
 
-    `update()` returns the pixel delta to inject this frame, or None. The neutral
-    point is wherever the hand was when look was switched on, so the hand does
-    not have to be held in the middle of the frame.
+    Two modes:
+
+    * "stick": the hand is a joystick. The further the palm is from where it was
+      calibrated, the faster the view turns, and it keeps turning for as long as
+      he holds it there.
+    * "direct": the hand is a mouse. Moving the palm turns the view by an amount
+      proportional to how far he moved it, and it stops when he stops.
+
+    `set_palm()` is fed at the model's rate; `step()` is called by the look
+    thread at LOOK_HZ and returns the pixels to inject right now. Splitting the
+    two is what keeps the view smooth when the model only manages 20 frames a
+    second: the model decides where the hand is, the look thread turns that into
+    mouse motion 90 times a second.
     """
+
+    MODE_STICK = "stick"
+    MODE_DIRECT = "direct"
 
     def __init__(self, dead_zone=LOOK_DEAD_ZONE, max_speed=LOOK_MAX_SPEED,
                  curve=LOOK_CURVE, smoothing=LOOK_SMOOTHING, max_step=LOOK_MAX_STEP,
@@ -973,7 +1000,10 @@ class CameraLook:
                  recenter_after=LOOK_RECENTER_AFTER_S,
                  yield_s=LOOK_YIELD_MS / 1000.0,
                  calibrate_ms=LOOK_CALIBRATE_MS,
-                 calibrate_radius=LOOK_CALIBRATE_RADIUS):
+                 calibrate_radius=LOOK_CALIBRATE_RADIUS,
+                 mode=LOOK_MODE, gain=LOOK_GAIN,
+                 move_dead_zone=LOOK_MOVE_DEAD_ZONE,
+                 direct_share=LOOK_DIRECT_SHARE):
         self.dead_zone = float(dead_zone)
         self.max_speed = float(max_speed)
         self.curve = float(curve)
@@ -983,10 +1013,17 @@ class CameraLook:
         self.invert_y = bool(invert_y)
         self.recenter_after = float(recenter_after)
         self.yield_s = float(yield_s)
+        self.mode = mode if mode in (self.MODE_STICK, self.MODE_DIRECT) else self.MODE_STICK
+        self.gain = float(gain)
+        self.move_dead_zone = float(move_dead_zone)
+        self.direct_share = min(max(float(direct_share), 0.05), 1.0)
         self.enabled = False
         self.neutral = None
+        self.palm = None
+        self.last_palm = None
+        self.pending = np.zeros(2)
         self.ema = np.zeros(2)
-        self.last_update = None
+        self.last_step = None
         self.lost_at = None
         self.suspended_until = 0.0
         self.moves_sent = 0
@@ -995,25 +1032,49 @@ class CameraLook:
         self.calibrating = False
         self._samples = []
         self._calibrate_from = 0.0
+        self._lock = threading.Lock()
+
+    # -- lifecycle ---------------------------------------------------------
 
     def enable(self, now: float, palm=None):
-        self.enabled = True
-        self.neutral = None if palm is None else np.array(palm, dtype=float)
-        self.ema[:] = 0.0
-        self.last_update = now
-        self.lost_at = None
-        self.suspended_until = 0.0
-        self.calibrating = self.neutral is None
-        self._samples = []
-        self._calibrate_from = now
+        with self._lock:
+            self.enabled = True
+            self.neutral = None if palm is None else np.array(palm, dtype=float)
+            self.palm = None if palm is None else np.array(palm, dtype=float)
+            self.last_palm = None
+            self.pending[:] = 0.0
+            self.ema[:] = 0.0
+            self.last_step = now
+            self.lost_at = None
+            self.suspended_until = 0.0
+            self.calibrating = self.neutral is None
+            self._samples = []
+            self._calibrate_from = now
 
     def disable(self):
-        self.enabled = False
-        self.neutral = None
-        self.ema[:] = 0.0
-        self.lost_at = None
-        self.calibrating = False
-        self._samples = []
+        with self._lock:
+            self.enabled = False
+            self.neutral = None
+            self.palm = None
+            self.last_palm = None
+            self.pending[:] = 0.0
+            self.ema[:] = 0.0
+            self.lost_at = None
+            self.calibrating = False
+            self._samples = []
+
+    def suspend(self, now: float):
+        """He is using the real mouse: stand down, and come back without a jump."""
+        with self._lock:
+            self.suspended_until = now + self.yield_s
+            self.ema[:] = 0.0
+            self.pending[:] = 0.0
+
+    @property
+    def suspended(self) -> bool:
+        return time.monotonic() < self.suspended_until
+
+    # -- calibration -------------------------------------------------------
 
     def _keep_recent_samples(self, now: float, p) -> None:
         """Keep only samples from the last moment, close to where the hand is now."""
@@ -1038,142 +1099,203 @@ class CameraLook:
         arr = np.array([sample for _when, sample in self._samples], dtype=float)
         return np.mean(arr, axis=0)
 
-    def suspend(self, now: float):
-        """The real mouse is being used - stand down for a moment."""
-        self.suspended_until = now + self.yield_s
-        self.ema[:] = 0.0
+    # -- the model's view of the hand --------------------------------------
 
-    @property
-    def suspended(self) -> bool:
-        return time.monotonic() < self.suspended_until
+    def set_palm(self, palm, now: float):
+        """Feed the look hand's palm position (normalised 0..1), or None if gone."""
+        with self._lock:
+            if not self.enabled:
+                return
+            if palm is None:
+                if self.lost_at is None:
+                    self.lost_at = now
+                self.palm = None
+                self.last_palm = None
+                if self.neutral is None:
+                    self._samples = []
+                    self._calibrate_from = now
+                return
+            p = np.asarray(palm, dtype=float)
+            if self.lost_at is not None:
+                gone_for = now - self.lost_at
+                self.lost_at = None
+                if gone_for >= self.recenter_after:
+                    # came back somewhere else: settle there, then calibrate again
+                    self.neutral = None
+                    self.calibrating = True
+                    self._samples = []
+                    self._calibrate_from = now
+                    self.last_palm = None
+                    self.pending[:] = 0.0
+                    self.palm = p
+                    return
+            if self.neutral is None:
+                self._samples.append((now, p.copy()))
+                if len(self._samples) > 120:
+                    self._samples.pop(0)
+                self._keep_recent_samples(now, p)
+                settled = self._settled(now)
+                if settled is not None:
+                    self.neutral = settled
+                    self.calibrating = False
+                    self._samples = []
+                    self.last_palm = p.copy()     # direct mode starts from here
+                    self.last_step = now
+                elif now - self._calibrate_from >= self.calibrate_s * 4.0:
+                    # he never held still: take where the hand is now and get on with it
+                    self.neutral = p.copy()
+                    self.calibrating = False
+                    self._samples = []
+                    self.last_palm = p.copy()
+                    self.last_step = now
+                self.palm = p
+                return
+            self.palm = p
+            if self.mode == self.MODE_DIRECT:
+                if self.last_palm is not None:
+                    move = p - self.last_palm
+                    if max(abs(move[0]), abs(move[1])) > self.move_dead_zone:
+                        self.pending += move * self.gain
+                self.last_palm = p.copy()
+
+    # -- the look thread ---------------------------------------------------
+
+    def step(self, now: float):
+        """The pixels to inject right now, or None. Called at LOOK_HZ."""
+        with self._lock:
+            if not self.enabled or self.neutral is None:
+                self.last_step = now
+                return None
+            if now < self.suspended_until:
+                self.ema[:] = 0.0
+                self.pending[:] = 0.0
+                self.last_step = now
+                return None
+            dt = 0.0 if self.last_step is None else min(max(now - self.last_step, 0.0), 0.1)
+            self.last_step = now
+            if self.mode == self.MODE_DIRECT:
+                if not self.pending.any():
+                    return None
+                step = self.pending * self.direct_share
+                self.pending -= step
+            else:
+                if self.palm is None:
+                    self.ema[:] = 0.0
+                    return None
+                offset = self.palm - self.neutral
+                distance = float(np.hypot(offset[0], offset[1]))
+                if distance <= self.dead_zone:
+                    target = np.zeros(2)
+                else:
+                    unit = offset / distance
+                    span = max(1e-6, 0.5 - self.dead_zone)
+                    push = min(1.0, (distance - self.dead_zone) / span)
+                    speed = (push ** self.curve) * self.max_speed
+                    target = unit * speed * dt
+                self.ema = self.ema * (1.0 - self.smoothing) + target * self.smoothing
+                step = self.ema.copy()
+            if self.invert_x:
+                step[0] = -step[0]
+            if self.invert_y:
+                step[1] = -step[1]
+            size = float(np.hypot(step[0], step[1]))
+            if size > self.max_step and size > 0.0:
+                step *= self.max_step / size
+            dx, dy = int(round(step[0])), int(round(step[1]))
+            if dx == 0 and dy == 0:
+                return None
+            self.moves_sent += 1
+            return (dx, dy)
 
     def update(self, palm, now: float):
-        """Feed the look hand's palm position. Returns (dx, dy) or None."""
-        if not self.enabled:
-            return None
-
-        if palm is None:
-            if self.lost_at is None:
-                self.lost_at = now
-            self.ema *= 0.5
-            if self.neutral is None:
-                # still calibrating and the hand went away: start over when it is back
-                self._samples = []
-                self._calibrate_from = now
-            return None
-
-        p = np.asarray(palm, dtype=float)
-        if self.lost_at is not None:
-            gone_for = now - self.lost_at
-            self.lost_at = None
-            if gone_for >= self.recenter_after:
-                # hand came back somewhere else - settle there, then calibrate again
-                self.neutral = None
-                self.calibrating = True
-                self._samples = []
-                self._calibrate_from = now
-                self.ema[:] = 0.0
-                self.last_update = now
-                return None
-
-        if self.neutral is None:
-            # Calibration: his hand sets the middle of the picture. Averaging a
-            # still hand for LOOK_CALIBRATE_MS means the neutral point is where
-            # he actually holds it, not wherever the first frame happened to
-            # catch it - that is what used to make the camera drift on its own.
-            self._samples.append((now, p.copy()))
-            if len(self._samples) > 120:
-                self._samples.pop(0)
-            self._keep_recent_samples(now, p)
-            settled = self._settled(now)
-            waited = now - self._calibrate_from
-            if settled is not None:
-                self.neutral = settled
-                self.calibrating = False
-                self._samples = []
-                self.ema[:] = 0.0
-                self.last_update = now
-            elif waited >= self.calibrate_s * 4.0:
-                # he never held still - take where the hand is now and get on with it
-                self.neutral = p.copy()
-                self.calibrating = False
-                self._samples = []
-                self.ema[:] = 0.0
-                self.last_update = now
-            return None
-
-        if now < self.suspended_until:
-            # re-baseline continuously so there is no jump when look resumes
-            self.neutral = p.copy()
-            self.ema[:] = 0.0
-            self.last_update = now
-            return None
-
-        dt = 0.0 if self.last_update is None else min(max(now - self.last_update, 0.0), 0.1)
-        self.last_update = now
-
-        offset = p - self.neutral
-        distance = float(np.hypot(offset[0], offset[1]))
-        if distance <= self.dead_zone:
-            target = np.zeros(2)
-        else:
-            unit = offset / distance
-            span = max(1e-6, 0.5 - self.dead_zone)
-            push = min(1.0, (distance - self.dead_zone) / span)
-            speed = (push ** self.curve) * self.max_speed
-            target = unit * speed * dt
-
-        self.ema = self.ema * (1.0 - self.smoothing) + target * self.smoothing
-        step = self.ema.copy()
-        if self.invert_x:
-            step[0] = -step[0]
-        if self.invert_y:
-            step[1] = -step[1]
-        size = float(np.hypot(step[0], step[1]))
-        if size > self.max_step and size > 0.0:
-            step *= self.max_step / size
-        dx, dy = int(round(step[0])), int(round(step[1]))
-        if dx == 0 and dy == 0:
-            return None
-        self.moves_sent += 1
-        return dx, dy
+        """One model frame and one injection: the simple single-threaded path."""
+        self.set_palm(palm, now)
+        return self.step(now)
 
 
-CURSOR_TOLERANCE = 3
+class LookPilot:
+    """Injects the camera look on its own thread, at LOOK_HZ.
 
-
-def cursor_moved_by_other(previous, current, injected,
-                          tolerance: int = CURSOR_TOLERANCE) -> bool:
-    """True when the pointer moved by more than the tool itself injected.
-
-    `injected` is the delta we sent between the two samples. If our own move has
-    not landed yet the residual is exactly minus our delta, which is why the
-    limit grows with the size of the injection instead of being a flat number.
+    The model says where the hand is, as fast as it can. This thread turns that
+    into mouse motion 90 times a second, so the view follows his hand smoothly
+    even when the model only manages 20 frames a second. It also owns the "he is
+    using the real mouse" check, which is one cheap GetCursorPos per tick.
     """
-    if previous is None or current is None:
-        return False
-    dx = current[0] - previous[0] - injected[0]
-    dy = current[1] - previous[1] - injected[1]
-    limit_x = max(tolerance, abs(injected[0]) + tolerance)
-    limit_y = max(tolerance, abs(injected[1]) + tolerance)
-    return abs(dx) > limit_x or abs(dy) > limit_y
+
+    def __init__(self, look: CameraLook, mouse_backend, watcher=None,
+                 hz: int = LOOK_HZ, on_error=None):
+        self.look = look
+        self.mouse = mouse_backend
+        self.watcher = watcher
+        self.interval = 1.0 / max(1.0, float(hz))
+        self.on_error = on_error
+        self.error = None
+        self.ticks = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="look", daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def set_palm(self, palm, now: float):
+        """Called from the inference thread with the model's newest palm."""
+        self.look.set_palm(palm, now)
+
+    def _run(self):
+        next_tick = time.monotonic()
+        while not self._stop.is_set():
+            now = time.monotonic()
+            try:
+                if self.look.enabled:
+                    if self.watcher is not None and self.watcher.poll():
+                        self.look.suspend(now)
+                    delta = self.look.step(now)
+                    if delta is not None:
+                        self.mouse.move(delta[0], delta[1])
+                        if self.watcher is not None:
+                            self.watcher.note_injected(delta[0], delta[1])
+                        self.ticks += 1
+            except Exception as exc:
+                self.error = str(exc)
+                self.look.disable()
+                if self.on_error is not None:
+                    self.on_error(exc)
+                return
+            next_tick += self.interval
+            slack = next_tick - time.monotonic()
+            if slack > 0:
+                time.sleep(slack)
+            else:
+                next_tick = time.monotonic()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.5)
 
 
 class CursorWatcher:
-    """Notices the real mouse without a hook: one GetCursorPos per frame.
+    """Notices the real mouse without a hook: one GetCursorPos per tick.
 
     A WH_MOUSE_LL callback runs Python inside the system input path, and while
     another thread holds the GIL the pointer stops moving - which is what
     happened the first time this tool ran. Reading the cursor position costs
-    one cheap call per frame and cannot delay his input.
+    one cheap call and cannot delay his input.
+
+    Our own injected motion must never look like his. The tool remembers where
+    its last injection should have put the pointer, clamped to the screen so an
+    injection that runs into an edge is not mistaken for him, and only calls it
+    his movement when the pointer is somewhere else than expected.
     """
 
     def __init__(self, tolerance: int = CURSOR_TOLERANCE):
         self.tolerance = int(tolerance)
         self.available = False
         self.error = None
+        self._expected = None
         self._last = None
-        self._injected = (0, 0)
+        self._screen = None
+        self._lock = threading.Lock()
         self._user32 = None
         self._point_type = None
         if sys.platform == "win32":
@@ -1187,26 +1309,66 @@ class CursorWatcher:
         else:
             self.error = "not windows"
 
+    def _read(self):
+        if not self.available:
+            return None
+        point = self._point_type()
+        try:
+            if not self._user32.GetCursorPos(ctypes.byref(point)):
+                return None
+        except Exception:
+            return None
+        return (int(point.x), int(point.y))
+
+    def _screen_size(self):
+        if self._screen is None:
+            try:
+                self._screen = (int(self._user32.GetSystemMetrics(0)),
+                                int(self._user32.GetSystemMetrics(1)))
+            except Exception:
+                self._screen = (0, 0)
+        return self._screen
+
     def note_injected(self, dx: int, dy: int):
         """Record what the tool just sent, so its own moves are not counted."""
-        self._injected = (int(dx), int(dy))
+        with self._lock:
+            here = self._expected if self._expected is not None else self._read()
+            if here is None:
+                return
+            width, height = self._screen_size()
+            x = here[0] + int(dx)
+            y = here[1] + int(dy)
+            if width > 0:
+                x = min(max(x, 0), width - 1)
+            if height > 0:
+                y = min(max(y, 0), height - 1)
+            self._expected = (x, y)
 
     def poll(self) -> bool:
         """True if the real mouse moved since the previous poll."""
-        if not self.available:
+        current = self._read()
+        if current is None:
             return False
-        point = self._point_type()
-        if not self._user32.GetCursorPos(ctypes.byref(point)):
+        with self._lock:
+            previous = self._last
+            self._last = current
+            if previous is not None and current == previous:
+                # The pointer did not move at all: the game pins or recentres it
+                # every frame, or our injection ran into a screen edge. None of
+                # that is him, and the expectation starts again from here.
+                self._expected = current
+                return False
+            expected = self._expected
+            self._expected = current
+        if expected is None:
             return False
-        current = (int(point.x), int(point.y))
-        moved = cursor_moved_by_other(self._last, current, self._injected,
-                                      self.tolerance)
-        self._last = current
-        self._injected = (0, 0)
-        return moved
+        return (abs(current[0] - expected[0]) > self.tolerance
+                or abs(current[1] - expected[1]) > self.tolerance)
 
     def stop(self):
-        self._last = None
+        with self._lock:
+            self._expected = None
+            self._last = None
 
 
 class LandmarkerHolder:
@@ -1441,21 +1603,38 @@ def ensure_model(path: str = MODEL_FILENAME) -> str:
     return path
 
 
-def create_landmarker(model_path: str = MODEL_FILENAME, num_hands: int = MAX_NUM_HANDS):
-    """MediaPipe's lightweight hand model (float16 task bundle), CPU."""
+def create_landmarker(model_path: str = MODEL_FILENAME, num_hands: int = MAX_NUM_HANDS,
+                      delegate: str = MODEL_DELEGATE):
+    """MediaPipe's hand model (float16 task bundle), CPU unless asked otherwise.
+
+    num_hands is what costs: two hands cost about twice one hand even when only
+    one hand is in view, which is why the second hand is only loaded while the
+    camera look is on. The frame size barely matters - the model resizes what it
+    is given to its own square input.
+    """
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
-    base = mp_python.BaseOptions(model_asset_path=model_path)
-    options = vision.HandLandmarkerOptions(
-        base_options=base,
-        running_mode=vision.RunningMode.VIDEO,
-        num_hands=max(1, int(num_hands)),
-        min_hand_detection_confidence=MIN_HAND_DETECTION_CONFIDENCE,
-        min_hand_presence_confidence=MIN_HAND_PRESENCE_CONFIDENCE,
-        min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
-    )
-    return vision.HandLandmarker.create_from_options(options)
+    def build(choice):
+        base = mp_python.BaseOptions(model_asset_path=model_path, delegate=choice)
+        options = vision.HandLandmarkerOptions(
+            base_options=base,
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=max(1, int(num_hands)),
+            min_hand_detection_confidence=MIN_HAND_DETECTION_CONFIDENCE,
+            min_hand_presence_confidence=MIN_HAND_PRESENCE_CONFIDENCE,
+            min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
+        )
+        return vision.HandLandmarker.create_from_options(options)
+
+    wanted = str(delegate or "cpu").strip().upper()
+    if wanted not in ("", "CPU"):
+        try:
+            return build(getattr(mp_python.BaseOptions.Delegate, wanted))
+        except Exception as exc:
+            print(f"[webswing] the {wanted} delegate is not usable here ({exc}). "
+                  "Running on the CPU instead.", file=sys.stderr)
+    return build(mp_python.BaseOptions.Delegate.CPU)
 
 
 class Flags:
@@ -1558,6 +1737,58 @@ class SharedState:
         self.look_hand = False
         self.look_calibrating = False
         self.error = None
+        self.perf = {"wait": [], "prep": [], "model": [], "frame": []}
+        self.slow_frames = 0
+
+
+def note_frame_time(shared: SharedState, wait_ms: float, prep_ms: float,
+                    model_ms: float, frame_ms: float, debug: bool = False) -> None:
+    """Keep a rolling record of where the frame time went, and say so when it spikes."""
+    loud = False
+    with shared.lock:
+        perf = shared.perf
+        for key, value in (("wait", wait_ms), ("prep", prep_ms),
+                           ("model", model_ms), ("frame", frame_ms)):
+            series = perf[key]
+            series.append(float(value))
+            if len(series) > 240:
+                del series[0]
+        if frame_ms >= SLOW_FRAME_MS:
+            shared.slow_frames += 1
+            loud = shared.slow_frames <= 5 or debug
+    if loud:
+        print(f"[webswing] slow frame {frame_ms:.0f} ms "
+              f"(wait {wait_ms:.0f} + prep {prep_ms:.0f} + model {model_ms:.0f})",
+              flush=True)
+
+
+def percentile(values, fraction: float) -> float:
+    """A percentile without pulling in a library: good enough for a timing line."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(fraction * (len(ordered) - 1)))))
+    return float(ordered[index])
+
+
+def perf_lines(perf, slow_frames: int = 0) -> list:
+    """Where the frame time actually went, as two short lines."""
+    frames = perf.get("frame") or []
+    if not frames:
+        return ["[webswing] no frame timing recorded."]
+    model = perf.get("model") or []
+    wait = perf.get("wait") or []
+    prep = perf.get("prep") or []
+    p50 = percentile(frames, 0.5)
+    fps = 1000.0 / p50 if p50 > 0 else 0.0
+    return [
+        f"[webswing] frames {len(frames)}  ~{fps:.0f} fps  p50 {p50:.0f} ms  "
+        f"p95 {percentile(frames, 0.95):.0f} ms  slow frames {slow_frames}",
+        f"[webswing] where it goes (p50/p95): model {percentile(model, 0.5):.0f}/"
+        f"{percentile(model, 0.95):.0f} ms   waiting for a frame "
+        f"{percentile(wait, 0.5):.0f}/{percentile(wait, 0.95):.0f} ms   prep "
+        f"{percentile(prep, 0.5):.0f}/{percentile(prep, 0.95):.0f} ms",
+    ]
 
 
 def step_controls(machine: GestureStateMachine, sequencer: KeySequencer,
@@ -1585,16 +1816,17 @@ def step_controls(machine: GestureStateMachine, sequencer: KeySequencer,
 
 
 def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureStateMachine,
-                   sequencer: KeySequencer, look: CameraLook, mouse_backend,
-                   watcher, shared: SharedState, flags: Flags,
-                   stop: threading.Event, require_focus=True,
+                   sequencer: KeySequencer, look: CameraLook, shared: SharedState,
+                   flags: Flags, stop: threading.Event, require_focus=True,
                    keywords=GAME_WINDOW_KEYWORDS, debug=False,
                    infer_size=(INFER_WIDTH, INFER_HEIGHT), fun=None,
                    swap_handedness=SWAP_HANDEDNESS):
     """One inference per captured frame, on the downscaled frame. Never a queue.
 
     Right hand swings, left hand turns the camera. Both come from the same
-    single model call per frame.
+    single model call per frame. This thread never injects mouse motion: it
+    hands the look hand's position to the look thread and moves on, so a slow
+    model can never make the camera stutter.
     """
     import cv2
     import mediapipe as mp
@@ -1607,7 +1839,6 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
     infer_fps = 0.0
     was_paused = False
     look_was_on = False
-    mouse_failed = False
     warned_admin = False
     focus_interval = max(0.0, FOCUS_CHECK_INTERVAL_MS / 1000.0)
     last_focus_check = -1e9
@@ -1617,7 +1848,9 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         landmarker = holder.ensure()
         if landmarker is None:
             break            # shutting down: the model is gone, do not touch it
+        t_loop = time.monotonic()
         frame, seq, t_capture = camera.latest.wait_newer_than(last_seq, timeout=0.2)
+        wait_ms = (time.monotonic() - t_loop) * 1000.0
         if frame is None or seq == last_seq:
             # no new picture: the camera stalled or was unplugged. Never leave a
             # key down on the strength of a frame we can no longer see.
@@ -1632,7 +1865,9 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
 
         if flags.paused:
             if not was_paused:
-                machine.reset()
+                # paused mid-pose: on resume the pose has to be shown again, it must
+                # not fire the instant he presses F9 a second time
+                machine.reset(now)
                 sequencer.release()
                 look.disable()
                 look_was_on = False
@@ -1652,10 +1887,6 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             look.disable()
             look_was_on = False
 
-        # one GetCursorPos per frame, no hook anywhere near his input
-        if look_on and watcher is not None and watcher.poll():
-            look.suspend(now)
-
         if require_focus:
             # re-read the window every frame while we are away, cache it while we are in
             if not focused or now - last_focus_check >= focus_interval:
@@ -1668,6 +1899,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             # nothing can fire and nothing is drawn: skip the model entirely
             machine.reset(now)
             sequencer.release()
+            look.set_palm(None, now)     # a stale hand must not keep turning the view
             with shared.lock:
                 shared.machine_state = machine.state
                 shared.cooldown_left = 0.0
@@ -1675,6 +1907,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
                 shared.focused = False
             continue
 
+        t_prep = time.monotonic()
         frame_h, frame_w = frame.shape[:2]
         infer_w, infer_h = infer_size_for(frame_w, frame_h, infer_size)
         small = cv2.resize(frame, (infer_w, infer_h), interpolation=cv2.INTER_AREA)
@@ -1695,6 +1928,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             stop.set()
             return
         infer_ms = (time.monotonic() - t0) * 1000.0
+        prep_ms = (t0 - t_prep) * 1000.0
 
         hands = []
         for index, landmarks in enumerate(result.hand_landmarks):
@@ -1710,8 +1944,10 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         swing, look_hand = assign_roles(hands, swap_handedness, look_on)
         verdict = swing.verdict if swing is not None else HandVerdict()
 
-        if require_focus and verdict.is_web_shooter:
-            # about to act on it: spend the one call that matters on a fresh check
+        if require_focus and verdict.is_web_shooter \
+                and now - last_focus_check >= FOCUS_FRESH_MS / 1000.0:
+            # about to act on it: spend the one call that matters on a fresh check,
+            # but not one per frame - reading the foreground window is not free
             focused = game_is_focused(keywords)
             last_focus_check = now
 
@@ -1729,21 +1965,11 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
                 print(f"[webswing] FIRE  capture->fire {((now - t_capture) * 1000):.0f} ms  "
                       f"infer {infer_ms:.1f} ms  {verdict.detail}")
 
-        delta = None
+        # the look thread turns this into mouse motion at LOOK_HZ, not here
         if look_on and focused and look_hand is not None:
-            delta = look.update(look_hand.palm, now)
+            look.set_palm(look_hand.palm, now)
         else:
-            delta = look.update(None, now)
-        if delta is not None and not mouse_failed:
-            try:
-                mouse_backend.move(delta[0], delta[1])
-                if watcher is not None:
-                    watcher.note_injected(delta[0], delta[1])
-            except Exception as exc:
-                mouse_failed = True
-                flags.set_look(False)
-                print(f"[webswing] mouse move failed ({exc}) - camera look switched off",
-                      file=sys.stderr)
+            look.set_palm(None, now)
 
         draw_hands = []
         for hand in hands:
@@ -1757,6 +1983,8 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
 
         count += 1
         now2 = time.monotonic()
+        note_frame_time(shared, wait_ms, prep_ms, infer_ms,
+                        (now2 - t_loop) * 1000.0, debug)
         if now2 - window_start >= 1.0:
             infer_fps = count / (now2 - window_start)
             count = 0
@@ -2320,6 +2548,11 @@ def parse_args(argv=None):
     p.add_argument("--debug", action="store_true", help="print timing for every swing")
     p.add_argument("--safe", action="store_true",
                    help="swing only: no camera look, no pointer watching, no hooks")
+    p.add_argument("--fps", type=int, default=CAPTURE_FPS,
+                   help=f"cap on camera reads per second (default {CAPTURE_FPS}; "
+                        "60 is worth a try when --bench shows the model is quick)")
+    p.add_argument("--bench", action="store_true",
+                   help="run a few seconds, print where the frame time goes, quit")
     return p.parse_args(argv)
 
 
@@ -2373,7 +2606,7 @@ def main(argv=None) -> int:
     shared.look_on = look_start
 
     try:
-        camera = Camera(index=args.camera)
+        camera = Camera(index=args.camera, fps=max(5, min(120, args.fps)))
     except Exception as exc:
         print(f"[webswing] {exc}", file=sys.stderr)
         return 1
@@ -2388,10 +2621,24 @@ def main(argv=None) -> int:
                   "will not stand down while you use the mouse - use F7 to turn it "
                   "off when you want the mouse.", file=sys.stderr)
 
+    def look_failed(exc):
+        flags.set_look(False)
+        print(f"[webswing] mouse move failed ({exc}) - camera look switched off",
+              file=sys.stderr)
+
+    pilot = LookPilot(look, backend, watcher, on_error=look_failed)
+    pilot.start()
+
+    if args.bench:
+        def bench_stop():
+            time.sleep(BENCH_SECONDS)
+            flags.request_quit()
+        threading.Thread(target=bench_stop, daemon=True).start()
+        print(f"[webswing] bench: running for {BENCH_SECONDS} s, then the timings.")
+
     infer = threading.Thread(
         target=inference_loop,
-        args=(camera, holder, machine, sequencer, look, backend, watcher, shared,
-              flags, stop),
+        args=(camera, holder, machine, sequencer, look, shared, flags, stop),
         kwargs={"require_focus": require_focus, "keywords": keywords,
                 "debug": args.debug, "fun": fun},
         name="inference", daemon=True)
@@ -2399,6 +2646,7 @@ def main(argv=None) -> int:
 
     window = "Web Swing"
     visible_now = False
+    ui_frame = None
 
     def show_window():
         nonlocal visible_now
@@ -2498,7 +2746,10 @@ def main(argv=None) -> int:
                     frame, _seq, _t = camera.latest.peek()
                     try:
                         if frame is not None:
-                            cv2.imshow(window, draw_overlay(cv2, frame.copy(), shared,
+                            if ui_frame is None or ui_frame.shape != frame.shape:
+                                ui_frame = np.empty_like(frame)
+                            np.copyto(ui_frame, frame)   # no fresh 900 KB every draw
+                            cv2.imshow(window, draw_overlay(cv2, ui_frame, shared,
                                                             camera.fps, flags.paused))
                         cv2.waitKey(1)
                     except cv2.error:
@@ -2525,6 +2776,7 @@ def main(argv=None) -> int:
     finally:
         stop.set()
         hotkeys.stop()
+        pilot.stop()
         if watcher is not None:
             watcher.stop()
         sequencer.stop()
@@ -2542,6 +2794,8 @@ def main(argv=None) -> int:
         except Exception:
             pass
         print(f"[webswing] stopped after {machine.fire_count} swing(s).")
+        for line in perf_lines(shared.perf, shared.slow_frames):
+            print(line)
         if FUN and SESSION_SUMMARY and fun is not None:
             for line in summary_lines(fun.session_swings or machine.fire_count,
                                       fun.best_combo, time.monotonic() - started_at):

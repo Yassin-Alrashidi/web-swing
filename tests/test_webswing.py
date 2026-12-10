@@ -5,6 +5,7 @@ firing state machine, the key timing and the hotkey wiring are all exercised
 directly. The landmark fixtures are real hand poses captured from photographs.
 """
 
+import ctypes
 import os
 import shutil
 import sys
@@ -960,15 +961,16 @@ class TestCameraLook(unittest.TestCase):
         for i in range(6):
             self.assertIsNone(look.update((0.95, 0.5), 0.033 + 0.033 * i))
 
-    def test_no_jump_when_look_resumes(self):
+    def test_the_view_comes_back_where_the_hand_is_without_a_jump(self):
         look = self.make(smoothing=1.0, yield_s=0.5)
-        look.update((0.5, 0.5), 0.0)
+        look.update((0.5, 0.5), 0.0)          # neutral
         look.suspend(0.033)
-        for i in range(15):
+        for i in range(15):                    # he uses the mouse, hand held out
             look.update((0.60, 0.5), 0.033 + 0.033 * i)
-        self.assertIsNone(look.update((0.60, 0.5), 0.60))
-        self.assertIsNone(look.update((0.60, 0.5), 0.633))
-        self.assertIsNotNone(self.settle(look, (0.95, 0.5), start_t=0.633))
+        delta = look.update((0.60, 0.5), 0.60)
+        self.assertIsNotNone(delta, "the view must pick up where his hand is")
+        self.assertLessEqual(abs(delta[0]), look.max_step, "that would be a jump")
+        self.assertLess(delta[0], 0)
 
     def test_hand_lost_then_back_recentres(self):
         look = self.make(recenter_after=0.5)
@@ -1202,32 +1204,80 @@ class TestLookEnabling(unittest.TestCase):
 # the mouse hook stays trivial
 # ---------------------------------------------------------------------------
 
-class TestCursorMove(unittest.TestCase):
-    """The pointer is watched by reading its position, never by hooking input."""
+class FakePoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-    def test_no_previous_sample(self):
-        self.assertFalse(ws.cursor_moved_by_other(None, (100, 100), (0, 0)))
 
-    def test_our_own_move_is_not_his(self):
-        self.assertFalse(ws.cursor_moved_by_other((100, 100), (105, 100), (5, 0)))
+class FakePointer:
+    """Stands in for user32: a cursor position we can move, and screen metrics."""
 
-    def test_a_move_that_has_not_landed_yet_is_not_his(self):
-        self.assertFalse(ws.cursor_moved_by_other((100, 100), (100, 100), (5, 0)))
+    def __init__(self, x=100, y=100, width=1920, height=1080):
+        self.point = (x, y)
+        self.screen = (width, height)
 
-    def test_his_move_on_top_of_ours_counts(self):
-        self.assertTrue(ws.cursor_moved_by_other((100, 100), (140, 100), (5, 0)))
+    def GetCursorPos(self, ref):
+        ref._obj.x, ref._obj.y = self.point
+        return 1
 
-    def test_his_move_with_no_injection_counts(self):
-        self.assertTrue(ws.cursor_moved_by_other((100, 100), (110, 100), (0, 0)))
+    def GetSystemMetrics(self, index):
+        return self.screen[0] if index == 0 else self.screen[1]
 
-    def test_one_pixel_of_jitter_is_ignored(self):
-        self.assertFalse(ws.cursor_moved_by_other((100, 100), (101, 100), (0, 0)))
 
-    def test_vertical_move_counts(self):
-        self.assertTrue(ws.cursor_moved_by_other((100, 100), (100, 60), (0, 0)))
+def make_watcher(pointer):
+    watcher = ws.CursorWatcher()
+    watcher.available = True
+    watcher._user32 = pointer
+    watcher._point_type = FakePoint
+    return watcher
 
 
 class TestCursorWatcher(unittest.TestCase):
+    """Our own injected motion must never be mistaken for his."""
+
+    def test_the_first_poll_never_blames_him(self):
+        pointer = FakePointer(100, 100)
+        watcher = make_watcher(pointer)
+        self.assertFalse(watcher.poll())
+        self.assertFalse(watcher.poll())
+
+    def test_our_own_move_is_not_his(self):
+        pointer = FakePointer(100, 100)
+        watcher = make_watcher(pointer)
+        watcher.poll()
+        pointer.point = (110, 100)          # the injection landed
+        watcher.note_injected(10, 0)
+        self.assertFalse(watcher.poll())
+
+    def test_his_move_on_top_of_ours_is_his(self):
+        pointer = FakePointer(100, 100)
+        watcher = make_watcher(pointer)
+        watcher.poll()
+        watcher.note_injected(10, 0)
+        pointer.point = (140, 100)          # 10 ours + 30 his
+        self.assertTrue(watcher.poll())
+
+    def test_a_small_jitter_is_not_him(self):
+        pointer = FakePointer(100, 100)
+        watcher = make_watcher(pointer)
+        watcher.poll()
+        pointer.point = (101, 100)
+        self.assertFalse(watcher.poll())
+
+    def test_running_into_the_screen_edge_is_not_him(self):
+        pointer = FakePointer(1915, 100)
+        watcher = make_watcher(pointer)
+        watcher.poll()
+        watcher.note_injected(40, 0)        # clamped at the edge: the pointer stays
+        self.assertFalse(watcher.poll())
+
+    def test_a_game_that_pins_the_cursor_is_not_him(self):
+        pointer = FakePointer(960, 540)
+        watcher = make_watcher(pointer)
+        watcher.poll()
+        for _ in range(5):
+            watcher.note_injected(-6, 2)        # the game recentres every frame
+            self.assertFalse(watcher.poll())
+
     def test_unavailable_platform_is_safe(self):
         watcher = ws.CursorWatcher()
         if sys.platform != "win32":
@@ -1236,6 +1286,115 @@ class TestCursorWatcher(unittest.TestCase):
         watcher.note_injected(4, -3)
         self.assertFalse(watcher.poll())
         watcher.stop()
+
+
+class TestLookPilot(unittest.TestCase):
+    """The look runs on its own thread, so a slow model cannot make it stutter."""
+
+    def make(self, mode="stick", hz=90, **kw):
+        look = make_look(mode=mode, calibrate_ms=0, **kw)
+        mouse = ws.RecordingMouseBackend()
+        pilot = ws.LookPilot(look, mouse, None, hz=hz)
+        return look, mouse, pilot
+
+    def test_the_view_keeps_turning_while_the_hand_is_off_centre(self):
+        look, mouse, pilot = self.make()
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)       # neutral
+        look.set_palm((0.85, 0.5), 0.033)    # hand held out to the side
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.35)
+        self.assertGreaterEqual(len(mouse.moves), 10,
+                                "the view stopped turning while the hand was held out")
+        self.assertTrue(all(dx < 0 for dx, _dy in mouse.moves))
+
+    def test_it_keeps_turning_between_model_frames(self):
+        """One model frame every 100 ms must not mean one mouse move every 100 ms."""
+        look, mouse, pilot = self.make(hz=90)
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)
+        look.set_palm((0.85, 0.5), 0.05)     # and then no new model frame at all
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.30)
+        self.assertGreaterEqual(len(mouse.moves), 10,
+                                "the look only moved when the model did")
+
+    def test_a_still_hand_in_the_middle_does_not_move_anything(self):
+        look, mouse, pilot = self.make()
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)
+        look.set_palm((0.52, 0.5), 0.033)    # inside the dead zone
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.2)
+        self.assertEqual(mouse.moves, [])
+
+    def test_direct_mode_is_mouse_like(self):
+        look, mouse, pilot = self.make(mode="direct", gain=1000.0)
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.05)
+        look.set_palm((0.6, 0.5), 0.1)       # a tenth of the frame to his left
+        time.sleep(0.35)
+        total = sum(dx for dx, _dy in mouse.moves)
+        self.assertLess(total, -40, f"expected a big left turn, got {total}")
+        self.assertGreater(total, -200, "direct mode must not keep turning")
+        moved = len(mouse.moves)
+        time.sleep(0.2)
+        self.assertEqual(len(mouse.moves), moved, "it kept moving with a still hand")
+
+    def test_nothing_moves_while_suspended(self):
+        look, mouse, pilot = self.make()
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)
+        look.set_palm((0.9, 0.5), 0.033)
+        look.suspend(time.monotonic())
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.2)
+        self.assertEqual(mouse.moves, [])
+
+    def test_a_mouse_error_turns_the_look_off_and_says_so(self):
+        class Broken:
+            def move(self, dx, dy):
+                raise OSError("SendInput failed")
+        look = make_look(calibrate_ms=0)
+        seen = []
+        pilot = ws.LookPilot(look, Broken(), None, on_error=seen.append)
+        look.enable(0.0)
+        look.set_palm((0.5, 0.5), 0.0)
+        look.set_palm((0.9, 0.5), 0.033)
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        time.sleep(0.2)
+        self.assertTrue(seen)
+        self.assertFalse(look.enabled)
+
+
+class TestPerfLines(unittest.TestCase):
+    def test_it_reports_where_the_time_went(self):
+        shared = ws.SharedState()
+        for i in range(20):
+            ws.note_frame_time(shared, 10.0, 1.0, 20.0 + i, 32.0)
+        lines = ws.perf_lines(shared.perf, shared.slow_frames)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("fps", lines[0])
+        self.assertIn("model", lines[1])
+        self.assertEqual(shared.slow_frames, 0)
+
+    def test_a_slow_frame_is_counted(self):
+        shared = ws.SharedState()
+        ws.note_frame_time(shared, 10.0, 1.0, 300.0, 320.0)
+        self.assertEqual(shared.slow_frames, 1)
+
+    def test_percentiles(self):
+        self.assertAlmostEqual(ws.percentile([1, 2, 3, 4, 5], 0.5), 3.0)
+        self.assertAlmostEqual(ws.percentile([1, 2, 3, 4, 5], 1.0), 5.0)
+        self.assertAlmostEqual(ws.percentile([], 0.5), 0.0)
 
 
 class FakeCv2:
@@ -1295,14 +1454,84 @@ class TestHolderShutdown(unittest.TestCase):
         thread = threading.Thread(
             target=ws.inference_loop,
             args=(Camera(), DeadHolder(), machine, seq, make_look(),
-                  ws.RecordingMouseBackend(), None, ws.SharedState(),
-                  ws.Flags(), stop),
+                  ws.SharedState(), ws.Flags(), stop),
             kwargs={"require_focus": False})
         thread.start()
         thread.join(timeout=3.0)
         stop.set(); seq.stop()
         self.assertFalse(thread.is_alive(), "loop should exit when the model is gone")
         self.assertEqual(machine.fire_count, 0)
+
+
+class TestFocusStopsTheLook(unittest.TestCase):
+    """A hand left up while the game is not in front must stop turning the view."""
+
+    def test_the_stale_hand_is_dropped_when_the_game_goes_away(self):
+        rec = fx.OPEN_PALM
+
+        class LM:
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+
+        class Cat:
+            category_name = "Right"          # mirrored frame: this is his left hand
+
+        landmarks = [LM(x, y) for x, y in rec["landmarks"]]
+
+        class Result:
+            hand_landmarks = [landmarks]
+            handedness = [[Cat()]]
+
+        class Holder:
+            def ensure(self):
+                return self
+            def detect_for_video(self, image, ts):
+                return Result()
+            def request(self, n):
+                pass
+
+        frames = ws.LatestFrame()
+        frame = np.zeros((ws.FRAME_HEIGHT, ws.FRAME_WIDTH, 3), dtype=np.uint8)
+
+        class Camera:
+            latest = frames
+
+        stop = threading.Event()
+        keys = ws.RecordingKeyBackend()
+        seq = ws.KeySequencer(keys)
+        seq.start()
+        machine = ws.GestureStateMachine()
+        look = make_look()
+        shared = ws.SharedState()
+        flags = ws.Flags(preview_visible=False)
+        flags.set_look(True)
+
+        def feed(seconds):
+            end_at = time.monotonic() + seconds
+            while time.monotonic() < end_at:
+                frames.put(frame, time.monotonic())
+                time.sleep(0.015)
+
+        thread = threading.Thread(
+            target=ws.inference_loop,
+            args=(Camera(), Holder(), machine, seq, look, shared, flags, stop),
+            kwargs={"require_focus": True})
+        thread.start()
+        try:
+            with mock.patch.object(ws, "game_is_focused", return_value=True):
+                feed(0.3)
+            self.assertIsNotNone(look.palm, "the hand should be driving the look")
+            with mock.patch.object(ws, "game_is_focused", return_value=False):
+                feed(0.5)
+            self.assertIsNone(look.palm, "a hand left up while he is away must stop "
+                                         "turning the view")
+            self.assertEqual(machine.fire_count, 0)
+        finally:
+            stop.set()
+            frames.close()
+            thread.join(timeout=3.0)
+            seq.stop()
+        self.assertFalse(thread.is_alive())
 
 
 class TestArguments(unittest.TestCase):
@@ -1321,6 +1550,10 @@ class TestArguments(unittest.TestCase):
         self.assertTrue(args.no_preview)
         self.assertTrue(args.debug)
         self.assertTrue(args.no_focus_check)
+
+    def test_the_capture_cap_defaults_to_the_config_value(self):
+        self.assertEqual(ws.parse_args([]).fps, ws.CAPTURE_FPS)
+        self.assertEqual(ws.parse_args(["--fps", "60"]).fps, 60)
 
 
 # ---------------------------------------------------------------------------
@@ -2181,8 +2414,22 @@ class TestStagingRun(unittest.TestCase):
 
 class TestModuleSurface(unittest.TestCase):
     def test_imports_without_camera_libraries(self):
-        self.assertNotIn("cv2", sys.modules)
-        self.assertNotIn("mediapipe", sys.modules)
+        """Importing webswing must not pull cv2 or mediapipe in.
+
+        Checked in a fresh interpreter: other tests in this file import the real
+        libraries on purpose (the drawing and inference tests), so looking at
+        this process's sys.modules would only report on test order.
+        """
+        import subprocess
+        code = (
+            "import sys, webswing;"
+            "print(int('cv2' in sys.modules), int('mediapipe' in sys.modules))"
+        )
+        root = os.path.dirname(HERE)
+        out = subprocess.run([sys.executable, "-c", code], cwd=root,
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "0 0", out.stdout)
 
     def test_config_values_are_sane(self):
         self.assertEqual(ws.FRAME_WIDTH, 640)
