@@ -25,7 +25,7 @@ import urllib.request
 
 import numpy as np
 
-VERSION = "4.0"
+VERSION = "4.1"
 
 # --- camera ---
 CAMERA_INDEX = 0
@@ -51,6 +51,12 @@ KEY_WALK = "w"
 KEY_SEND_MODE = "scancode"    # "scancode" (what games read) or "vk"
 TAP_HOLD_MS = 40              # the jump is a tap: down this long, then up
 KEY_TICK_MS = 10              # how often the key thread sends what it was asked for
+
+# --- the preview window ---
+PREVIEW_WIDTH = 400
+PREVIEW_HEIGHT = 300
+PREVIEW_WINDOW = "Web Swing 4.1"
+NO_HAND_LOG_S = 2.0           # say "no hand in view" this often, not every frame
 
 # --- the gesture ---
 CONFIRM_FRAMES = 2            # frames the pose has to agree before it fires
@@ -217,10 +223,10 @@ class HandRead:
     """What one frame said about the hand in it."""
 
     __slots__ = ("hand_present", "is_pose", "is_flat", "pitch", "palm_px",
-                 "fingers", "detail")
+                 "fingers", "detail", "points")
 
     def __init__(self, hand_present=False, is_pose=False, is_flat=False, pitch=None,
-                 palm_px=0.0, fingers=None, detail=""):
+                 palm_px=0.0, fingers=None, detail="", points=None):
         self.hand_present = hand_present
         self.is_pose = is_pose
         self.is_flat = is_flat
@@ -228,6 +234,7 @@ class HandRead:
         self.palm_px = palm_px
         self.fingers = fingers or {}
         self.detail = detail
+        self.points = points          # 21 (x, y) in 0..1 of the frame, for drawing
 
 
 def classify(pts, frame_width: int = FRAME_WIDTH) -> HandRead:
@@ -267,8 +274,11 @@ def read_hand(result, infer_w: int = INFER_WIDTH, infer_h: int = INFER_HEIGHT) -
     """One model result -> the hand in it, read."""
     if not getattr(result, "hand_landmarks", None):
         return HandRead()
-    pts3 = landmarks_to_points3(result.hand_landmarks[0], infer_w, infer_h)
-    return classify(pts3, frame_width=infer_w)
+    hand = result.hand_landmarks[0]
+    pts3 = landmarks_to_points3(hand, infer_w, infer_h)
+    read = classify(pts3, frame_width=infer_w)
+    read.points = np.array([[float(lm.x), float(lm.y)] for lm in hand])
+    return read
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +594,7 @@ class KeyRouter:
         self._down = set()
         self._tap_until = None
         self.events = []            # (time, key, "down"/"up") - what actually went out
+        self.on_send = None         # called with (state, [(key, action)], now) after a send
         self.transitions = 0
         self.taps = 0
         self._thread = None
@@ -652,6 +663,7 @@ class KeyRouter:
         with self._lock:
             state, self._state = self._state, self._state
             drop_all, self._release_all = self._release_all, False
+            start = len(self.events)
 
             if drop_all:
                 for key in list(self._down):
@@ -659,6 +671,7 @@ class KeyRouter:
                 self._tap_until = None
                 self._state = HandState.OFF
                 self._applied = HandState.OFF
+                self._notify(now, start)
                 return self._applied
 
             if state != self._applied:
@@ -669,7 +682,20 @@ class KeyRouter:
             if self._tap_until is not None and now >= self._tap_until:
                 self._send(now, self.key_jump, up=True)
                 self._tap_until = None
+
+            self._notify(now, start)
         return self._applied
+
+    def _notify(self, now: float, start: int) -> None:
+        """Tell the listener what went out in this tick, if anything did."""
+        callback = self.on_send
+        if callback is None or len(self.events) <= start:
+            return
+        sent = [(key, action) for _t, key, action in self.events[start:]]
+        try:
+            callback(self._applied, sent, now)
+        except Exception:
+            pass
 
     def _apply(self, now: float, state: str) -> None:
         want = self.wanted_keys(state)
@@ -976,25 +1002,270 @@ def create_landmarker(model_path: str = MODEL_FILENAME, num_hands: int = MAX_NUM
 
 
 
+
+# ---------------------------------------------------------------------------
+# What you can see: the small window and the log
+# ---------------------------------------------------------------------------
+
+HAND_LINKS = ((0, 1), (1, 2), (2, 3), (3, 4),
+              (0, 5), (5, 6), (6, 7), (7, 8),
+              (5, 9), (9, 10), (10, 11), (11, 12),
+              (9, 13), (13, 14), (14, 15), (15, 16),
+              (13, 17), (17, 18), (18, 19), (19, 20),
+              (0, 17))
+FINGERTIPS = (4, 8, 12, 16, 20)
+
+STATE_LABEL = {
+    HandState.WEB: "web pose",
+    HandState.WALK: "walk palm",
+    HandState.RUN: "run palm",
+    HandState.OFF: "fist / no hand",
+}
+STATE_SHORT = {
+    HandState.WEB: "WEB",
+    HandState.WALK: "WALK",
+    HandState.RUN: "RUN",
+    HandState.OFF: "OFF",
+}
+
+
+def clock_text(now: float) -> str:
+    """Wall-clock time for the log, to the millisecond."""
+    stamp = time.time() - (time.monotonic() - now)
+    return time.strftime("%H:%M:%S", time.localtime(stamp)) + f".{int(stamp % 1 * 1000):03d}"
+
+
+def describe_command(sent) -> str:
+    """('space','down'), ('shift','down') -> 'space down, shift down'."""
+    if not sent:
+        return "nothing"
+    return ", ".join(f"{key} {action}" for key, action in sent)
+
+
+def describe_command_short(sent) -> str:
+    """The same, in the big line on the preview: 'SPACE DOWN + SHIFT DOWN'."""
+    if not sent:
+        return "NOTHING"
+    return " + ".join(f"{key.upper()} {action.upper()}" for key, action in sent)
+
+
+class CommandLog:
+    """Keeps the last command sent, for the preview, and says it out loud."""
+
+    def __init__(self, log=print):
+        self.log = log
+        self.last = "NOTHING"
+        self.at = 0.0
+        self.count = 0
+
+    def __call__(self, state: str, sent, now: float) -> None:
+        self.count += 1
+        self.last = describe_command_short(sent)
+        self.at = now
+        self.log(f"[{clock_text(now)}] sent {describe_command(sent)}"
+                 f"   ({STATE_LABEL.get(state, state)})")
+
+
+def render_preview(frame, read=None, state: str = HandState.OFF,
+                   last_command: str = "NOTHING", fps=None, note=""):
+    """Draw one preview image. Pure: takes a frame, returns an image, no window.
+
+    The camera picture with the hand's landmarks on it, the state the hand is
+    being read as, and one big line with the last thing that was sent to the game.
+    """
+    import cv2
+
+    canvas = cv2.resize(frame, (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                        interpolation=cv2.INTER_AREA)
+    canvas = cv2.convertScaleAbs(canvas, alpha=0.85, beta=0)
+
+    points = getattr(read, "points", None) if read is not None else None
+    if points is not None:
+        pts = [(int(x * PREVIEW_WIDTH), int(y * PREVIEW_HEIGHT)) for x, y in points]
+        for a, b in HAND_LINKS:
+            if a < len(pts) and b < len(pts):
+                cv2.line(canvas, pts[a], pts[b], (0, 210, 255), 1, cv2.LINE_AA)
+        for index, point in enumerate(pts):
+            if 0 <= point[0] < PREVIEW_WIDTH and 0 <= point[1] < PREVIEW_HEIGHT:
+                colour = (60, 60, 255) if index in FINGERTIPS else (245, 245, 245)
+                cv2.circle(canvas, point, 3, colour, -1, cv2.LINE_AA)
+
+    # top bar: the last command that went to the game
+    cv2.rectangle(canvas, (0, 0), (PREVIEW_WIDTH, 30), (28, 28, 28), -1)
+    active = last_command not in ("", "NOTHING")
+    cv2.putText(canvas, f"SENT: {last_command}", (8, 22), cv2.FONT_HERSHEY_DUPLEX,
+                0.62, (80, 240, 80) if active else (200, 200, 200), 1, cv2.LINE_AA)
+    if fps:
+        cv2.putText(canvas, f"{fps:4.1f} fps", (PREVIEW_WIDTH - 74, 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA)
+
+    # bottom bar: what the hand is being read as
+    cv2.rectangle(canvas, (0, PREVIEW_HEIGHT - 26), (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                  (28, 28, 28), -1)
+    hand_colour = (200, 200, 200) if state == HandState.OFF else (80, 240, 80)
+    cv2.putText(canvas, f"HAND: {STATE_SHORT.get(state, state)}", (8, PREVIEW_HEIGHT - 8),
+                cv2.FONT_HERSHEY_DUPLEX, 0.6, hand_colour, 1, cv2.LINE_AA)
+    if note:
+        side = note
+    elif getattr(read, "pitch", None) is not None:
+        side = f"palm {read.pitch:.0f} deg"
+    else:
+        side = "no hand in view"
+    (text_w, _text_h), _base = cv2.getTextSize(side, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+    cv2.putText(canvas, side, (PREVIEW_WIDTH - 10 - text_w, PREVIEW_HEIGHT - 9),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA)
+
+    # a border that says, at a glance, whether anything is being held
+    border = (80, 240, 80) if state != HandState.OFF else (70, 70, 70)
+    cv2.rectangle(canvas, (0, 0), (PREVIEW_WIDTH - 1, PREVIEW_HEIGHT - 1), border, 2)
+    return canvas
+
+
+class PreviewWindow:
+    """The small window that sits beside the game.
+
+    On Windows it is made to never take the focus and to let mouse clicks fall
+    through to whatever is behind it, so having it open cannot stop the game
+    from getting the keys. If any of that fails the window still works, it just
+    behaves like an ordinary window.
+    """
+
+    def __init__(self, name: str = PREVIEW_WINDOW):
+        self.name = name
+        self.ok = False
+        self.warned = False
+        self.styled = False
+        self.disabled = False
+
+    @staticmethod
+    def display_available() -> bool:
+        """Windows and macOS always have one; on Linux, ask the environment.
+
+        Opening a window where there is no display does not raise in OpenCV, it
+        aborts the process, so this is checked before the window is created.
+        """
+        if sys.platform in ("win32", "darwin"):
+            return True
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+    def show(self, image):
+        import cv2
+        if self.disabled:
+            return None
+        if not self.display_available():
+            print("[webswing] there is no display here, so no preview window; "
+                  "the tool runs the same without it", file=sys.stderr)
+            self.disabled = True
+            return None
+        try:
+            if not self.ok:
+                cv2.namedWindow(self.name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+                cv2.resizeWindow(self.name, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                self.ok = True
+                self.styled = self.stay_out_of_the_way()
+            cv2.imshow(self.name, image)
+            return cv2.waitKey(1) & 0xFF
+        except Exception as exc:
+            if not self.warned:
+                print(f"[webswing] the preview window is not available ({exc}); "
+                      "carrying on without it", file=sys.stderr)
+                self.warned = True
+            self.ok = False
+            self.disabled = True
+            return None
+
+    def close(self) -> None:
+        try:
+            import cv2
+            cv2.destroyWindow(self.name)
+            cv2.waitKey(1)
+        except Exception:
+            pass
+
+    def stay_out_of_the_way(self) -> bool:
+        """Windows: no focus, no clicks, always visible. True when it took."""
+        if sys.platform != "win32":
+            return False
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.FindWindowW.restype = ctypes.c_void_p
+            user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.GetWindowLongW.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_long)
+            user32.SetWindowPos.argtypes = (ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_uint)
+            hwnd = user32.FindWindowW(None, self.name)
+            if not hwnd:
+                return False
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                  style | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+            HWND_TOPMOST = ctypes.c_void_p(-1)
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0010
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            return True
+        except Exception:
+            return False
+
+
 # ---------------------------------------------------------------------------
 # The loop
 # ---------------------------------------------------------------------------
 
-def inference_loop(camera, holder, keys, stop, machine=None,
-                   infer_size=(INFER_WIDTH, INFER_HEIGHT), debug=False, log=print):
+def rejection_reason(machine, read) -> str:
+    """Why this frame did not move the state. Only asked for under --debug."""
+    if not read.hand_present:
+        return "no hand in view"
+    pitch = "" if read.pitch is None else f" (palm {read.pitch:.0f} deg from horizontal)"
+    wanted = machine.candidate(read.is_pose, read.is_flat)
+    if wanted != machine.state:
+        if machine._pending == wanted and machine._hits < machine.confirm_frames:
+            return (f"not steady yet: {wanted} for {machine._hits}/"
+                    f"{machine.confirm_frames} frames{pitch}")
+        return f"{wanted} seen, waiting for the next frame{pitch}"
+    if machine.state == HandState.OFF:
+        return f"fingers do not match a gesture{pitch} [{read.detail}]"
+    return ""
+
+
+def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
+                   commands=None, infer_size=(INFER_WIDTH, INFER_HEIGHT),
+                   debug=False, log=print):
     """One frame at a time, newest only. The keys change on the frame the hand changes."""
     import cv2
     import mediapipe as mp
 
     if machine is None:
         machine = HandState()
+    if commands is None:
+        commands = CommandLog(log)
+    if getattr(keys, "on_send", None) is None:
+        keys.on_send = commands
+
     last_seq = -1
     last_frame_at = time.monotonic()
+    last_no_hand = 0.0
+    last_reason = ""
+    last_reason_at = 0.0
     state = HandState.OFF
     while not stop.is_set():
         landmarker = holder.ensure()
         if landmarker is None:
+            log("[webswing] the hand model was closed; stopping")
             break
+        error = getattr(camera, "error", None)
+        if error:
+            log(f"[webswing] the camera stopped: {error}")
+            break
+
         frame, seq, _t = camera.latest.wait_newer_than(last_seq, timeout=0.2)
         if frame is None or seq == last_seq:
             # The camera went quiet: nothing may stay pressed because of a
@@ -1014,21 +1285,29 @@ def inference_loop(camera, holder, keys, stop, machine=None,
         result = landmarker.detect_for_video(image, int(now * 1000))
         read = read_hand(result, infer_size[0], infer_size[1])
 
-        if debug:
-            pitch = "None" if read.pitch is None else f"{read.pitch:.0f}deg"
-            log(f"[debug] pose={read.is_pose} flat={read.is_flat} pitch={pitch} "
-                f"palm={read.palm_px:.0f}px {read.detail}")
-
         wanted = machine.update(read.is_pose, read.is_flat, read.pitch, now)
         if wanted != state:
-            keys.set_state(wanted)
+            keys.set_state(wanted)      # the router logs what actually goes out
             state = wanted
-            log({
-                HandState.WEB: "[webswing] web: holding",
-                HandState.WALK: "[webswing] walking",
-                HandState.RUN: "[webswing] running",
-                HandState.OFF: "[webswing] stop",
-            }[wanted])
+
+        if not read.hand_present and now - last_no_hand >= NO_HAND_LOG_S:
+            last_no_hand = now
+            log(f"[{clock_text(now)}] no hand in view")
+
+        if debug:
+            reason = rejection_reason(machine, read)
+            if reason and (reason != last_reason or now - last_reason_at >= 1.0):
+                log(f"[{clock_text(now)}] rejected: {reason}")
+                last_reason = reason
+                last_reason_at = now
+
+        if preview is not None:
+            key = preview.show(render_preview(
+                frame, read, state, commands.last,
+                fps=getattr(camera, "fps", None),
+                note="" if read.hand_present else "no hand in view"))
+            if key in (ord("q"), 27):
+                stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -1047,8 +1326,10 @@ def build_parser():
                         help="post the keys at the game window instead of sending them as input")
     parser.add_argument("--hwnd", type=lambda s: int(s, 0), default=0,
                         help="window handle to use with --post (default: find the game window)")
+    parser.add_argument("--no-preview", action="store_true",
+                        help="run without the small preview window")
     parser.add_argument("--debug", action="store_true",
-                        help="print what each frame said about the hand")
+                        help="print why a frame did not count as a gesture")
     parser.add_argument("--version", action="version", version=f"webswing {VERSION}")
     return parser
 
@@ -1081,6 +1362,7 @@ def main(argv=None):
     stop = threading.Event()
     camera = None
     holder = None
+    preview = None
     try:
         try:
             holder = LandmarkerHolder(ensure_model(), MAX_NUM_HANDS)
@@ -1101,12 +1383,27 @@ def main(argv=None):
         print("[webswing] nothing is sent unless a hand is seen. Ctrl+C stops it.")
         print("[webswing] if the game ignores it, run run.bat as administrator "
               "(a game running as administrator ignores normal input).")
+        preview = None
+        if not args.no_preview:
+            preview = PreviewWindow()
+            print(f"[webswing] preview: a small window called '{PREVIEW_WINDOW}' "
+                  "(it does not take the focus; --no-preview turns it off).")
+        commands = CommandLog()
+        keys.on_send = commands
         inference_loop(camera, holder, keys=keys, stop=stop,
-                       machine=HandState(), debug=args.debug)
+                       machine=HandState(), preview=preview, commands=commands,
+                       debug=args.debug)
+        if getattr(camera, "error", None):
+            print(f"[webswing] the camera stopped answering: {camera.error}. "
+                  "Check it is still plugged in and not used by another program, "
+                  "then run run.bat again.", file=sys.stderr)
+            return 3
     except KeyboardInterrupt:
         print("\n[webswing] stopping.")
     finally:
         stop.set()
+        if preview is not None:
+            preview.close()
         if camera is not None:
             camera.stop()
         keys.release_all()

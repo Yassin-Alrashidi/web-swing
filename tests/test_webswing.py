@@ -600,7 +600,152 @@ class TestLoopWiring(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# What version 4.0 does not have any more
+# The preview and the log
+# ---------------------------------------------------------------------------
+
+def scene(width=640, height=480):
+    """A frame that looks enough like a camera picture to draw on."""
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    for y in range(height):
+        frame[y, :] = (40 + y // 8, 45 + y // 10, 60 + y // 12)
+    frame[height // 3:height // 2, width // 6:width // 2] = (90, 80, 70)
+    return frame
+
+
+def read_with_points(name, state_flat=True):
+    read = fixture_read(name)
+    rec = fx.__dict__[name]
+    read.points = np.array([[x, y] for x, y in rec["landmarks"]])
+    return read
+
+
+class TestPreviewRender(unittest.TestCase):
+    def test_the_image_is_the_window_size(self):
+        image = ws.render_preview(scene(), read_with_points("HORNS_PHOTO"), WEB, "SHIFT DOWN")
+        self.assertEqual(image.shape, (ws.PREVIEW_HEIGHT, ws.PREVIEW_WIDTH, 3))
+
+    def test_the_landmarks_are_drawn(self):
+        plain = ws.render_preview(scene(), None, OFF, "NOTHING")
+        drawn = ws.render_preview(scene(), read_with_points("HORNS_PHOTO"), OFF, "NOTHING")
+        self.assertFalse(np.array_equal(plain, drawn), "nothing was drawn for the hand")
+        # the bright skeleton pixels only exist in the drawn one
+        bright = (drawn[:200, :, :].min(axis=2) > 180).sum()
+        self.assertGreater(bright, 100)
+
+    def test_the_state_is_visible(self):
+        web = ws.render_preview(scene(), read_with_points("HORNS_PHOTO"), WEB, "SHIFT DOWN")
+        off = ws.render_preview(scene(), None, OFF, "NOTHING")
+        self.assertFalse(np.array_equal(web, off))
+        # green border when something is held, grey when nothing is
+        self.assertTrue((web[1, 1] == np.array([80, 240, 80])).all())
+        self.assertFalse((off[1, 1] == np.array([80, 240, 80])).all())
+
+    def test_the_last_command_is_written_on_it(self):
+        image = ws.render_preview(scene(), None, OFF, "NOTHING")
+        bar = image[2:28, 4:ws.PREVIEW_WIDTH - 4]
+        self.assertGreater((bar.min(axis=2) > 150).sum(), 50, "the SENT line is not on the image")
+
+    def test_a_missing_hand_says_so(self):
+        image = ws.render_preview(scene(), None, OFF, "NOTHING", note="no hand in view")
+        self.assertEqual(image.shape, (ws.PREVIEW_HEIGHT, ws.PREVIEW_WIDTH, 3))
+
+
+class TestCommandLog(unittest.TestCase):
+    def test_a_command_is_described(self):
+        self.assertEqual(ws.describe_command([("space", "down"), ("shift", "down")]),
+                         "space down, shift down")
+        self.assertEqual(ws.describe_command_short([("space", "down")]), "SPACE DOWN")
+        self.assertEqual(ws.describe_command_short([]), "NOTHING")
+
+    def test_the_log_says_the_time_the_command_and_the_gesture(self):
+        lines = []
+        log = ws.CommandLog(log=lines.append)
+        log(WEB, [("shift", "down"), ("space", "down")], time.monotonic())
+        self.assertEqual(len(lines), 1)
+        self.assertIn("sent shift down, space down", lines[0])
+        self.assertIn("web pose", lines[0])
+        self.assertRegex(lines[0], r"^\[\d\d:\d\d:\d\d\.\d\d\d\] ")
+        self.assertEqual(log.last, "SHIFT DOWN + SPACE DOWN")
+        self.assertEqual(log.count, 1)
+
+    def test_the_router_tells_the_log_what_it_sent(self):
+        keys = ws.KeyRouter(ws.RecordingKeyBackend(), tap_s=0.04)
+        seen = []
+        keys.on_send = lambda state, sent, now: seen.append((state, list(sent)))
+        keys.set_state(WEB)
+        keys.tick(100.0)
+        keys.tick(100.04)                      # the jump tap comes back up
+        self.assertEqual(seen[0], (WEB, [("shift", "down"), ("space", "down")]))
+        self.assertEqual(seen[1], (WEB, [("space", "up")]))
+
+
+class TestDebugReasons(unittest.TestCase):
+    def test_no_hand(self):
+        self.assertEqual(ws.rejection_reason(ws.HandState(), ws.HandRead()), "no hand in view")
+
+    def test_fingers_that_match_nothing(self):
+        reason = ws.rejection_reason(ws.HandState(), fixture_read("POINT_INDEX_ONLY"))
+        self.assertIn("fingers do not match", reason)
+
+    def test_a_change_that_is_not_steady_yet(self):
+        machine = ws.HandState(confirm_frames=3)
+        machine.update(True, False, None, 0.0)
+        self.assertIn("not steady yet", ws.rejection_reason(machine, fixture_read("HORNS_PHOTO")))
+
+    def test_nothing_to_say_when_the_hand_is_doing_what_it_should(self):
+        machine = ws.HandState()
+        for _ in range(3):
+            machine.update(True, False, None, 0.0)
+        self.assertEqual(ws.rejection_reason(machine, fixture_read("HORNS_PHOTO")), "")
+
+
+class TestCameraFailure(unittest.TestCase):
+    def test_a_camera_that_dies_says_so_and_stops(self):
+        lines = []
+        keys = ws.KeyRouter(ws.RecordingKeyBackend(), tick_s=0.005)
+        keys.start()
+        camera = FakeCamera([blank_frame() for _ in range(3)])
+        camera.error = "camera stopped returning frames"
+        holder = FakeHolder(FakeLandmarker(fixture_landmarks("HORNS_PHOTO")))
+        stop = threading.Event()
+        thread = threading.Thread(target=ws.inference_loop,
+                                  args=(camera, holder, keys, stop),
+                                  kwargs=dict(log=lines.append), daemon=True)
+        thread.start()
+        thread.join(timeout=3.0)
+        keys.stop()
+        self.assertFalse(thread.is_alive(), "the loop did not stop on a dead camera")
+        self.assertTrue(any("camera stopped" in line for line in lines), lines)
+
+    def test_the_preview_window_degrades_instead_of_crashing(self):
+        window = ws.PreviewWindow("webswing-test-window")
+        image = ws.render_preview(scene(), None, OFF, "NOTHING")
+        try:
+            window.show(image)                 # no screen here: must not take us down
+        finally:
+            window.close()
+        if not window.display_available():
+            self.assertTrue(window.disabled)
+            self.assertIsNone(window.show(image))
+
+    def test_a_display_is_looked_for_before_any_window_is_created(self):
+        self.assertIsInstance(ws.PreviewWindow.display_available(), bool)
+
+
+class TestNoPreviewFlag(unittest.TestCase):
+    def test_the_flag_exists_and_is_off_by_default(self):
+        parser = ws.build_parser()
+        self.assertFalse(parser.parse_args([]).no_preview)
+        self.assertTrue(parser.parse_args(["--no-preview"]).no_preview)
+
+    def test_the_loop_runs_without_a_preview(self):
+        keys, _holder = TestLoopWiring().run_loop(fixture_landmarks("HORNS_PHOTO"),
+                                                  wait_for=WEB)
+        self.assertEqual(keys.state, WEB)
+
+
+# ---------------------------------------------------------------------------
+# What version 4.1 does not have any more
 # ---------------------------------------------------------------------------
 
 class TestScope(unittest.TestCase):
@@ -609,8 +754,8 @@ class TestScope(unittest.TestCase):
             self.source = fh.read()
         self.lower = code_only(self.source)
 
-    def test_version_is_4_0(self):
-        self.assertEqual(ws.VERSION, "4.0")
+    def test_version_is_4_1(self):
+        self.assertEqual(ws.VERSION, "4.1")
 
     def test_there_is_no_focus_check_left(self):
         for needle in ("getforegroundwindow", "getactivewindow", "game_is_focused",
@@ -626,9 +771,11 @@ class TestScope(unittest.TestCase):
                        "swinghand", "swipedown", "cursorwatcher", "mouse"):
             self.assertNotIn(needle, self.lower, needle)
 
-    def test_no_preview_window_and_no_overlay_drawing(self):
-        for needle in ("imshow", "namedwindow", "createtrackbar", "always_on_top",
-                       "setwindowpos", "overlay"):
+    def test_the_only_window_is_the_small_preview_and_it_is_optional(self):
+        self.assertEqual(self.lower.count("namedwindow"), 1, "one window, created once")
+        self.assertIn("no_preview", self.lower, "the preview must be switchable off")
+        self.assertIn("display_available", self.lower, "no window where there is no display")
+        for needle in ("window_fullscreen", "createtrackbar", "overlay"):
             self.assertNotIn(needle, self.lower, needle)
 
     def test_only_the_three_keys_exist(self):
