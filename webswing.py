@@ -25,7 +25,7 @@ import urllib.request
 
 import numpy as np
 
-VERSION = "4.1"
+VERSION = "4.2"
 
 # --- camera ---
 CAMERA_INDEX = 0
@@ -55,7 +55,7 @@ KEY_TICK_MS = 10              # how often the key thread sends what it was asked
 # --- the preview window ---
 PREVIEW_WIDTH = 400
 PREVIEW_HEIGHT = 300
-PREVIEW_WINDOW = "Web Swing 4.1"
+PREVIEW_WINDOW = f"Web Swing {VERSION}"
 NO_HAND_LOG_S = 2.0           # say "no hand in view" this often, not every frame
 
 # --- the gesture ---
@@ -410,62 +410,146 @@ class RecordingKeyBackend(KeyBackend):
         self.events.append((key, "up", time.monotonic()))
 
 
+# The Win32 input structures, spelled out with fixed-width types.
+#
+# This is where 4.1 was broken: the union held only KEYBDINPUT, so on a 64-bit
+# Windows sizeof(INPUT) came out 32 bytes instead of 40, SendInput rejected the
+# structure with error 87 (ERROR_INVALID_PARAMETER) and no key was ever sent.
+# The union must hold every member of the real union, because its size is what
+# sets the size of INPUT. The types below are pinned to their Windows widths
+# (DWORD 4, WORD 2, LONG 4, ULONG_PTR pointer-sized) so the layout is the same
+# on every machine and can be checked without Windows.
+
+DWORD = ctypes.c_uint32
+WORD = ctypes.c_uint16
+LONG = ctypes.c_int32
+UINT = ctypes.c_uint32
+ULONG_PTR = ctypes.c_size_t
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", WORD), ("wScan", WORD), ("dwFlags", DWORD),
+                ("time", DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", LONG), ("dy", LONG), ("mouseData", DWORD),
+                ("dwFlags", DWORD), ("time", DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", DWORD), ("wParamL", WORD), ("wParamH", WORD)]
+
+
+class INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", DWORD), ("u", INPUTUNION)]
+
+
+def input_struct_sizes() -> tuple:
+    """(sizeof(INPUT), sizeof(KEYBDINPUT)) as the C compiler would lay them out."""
+    return ctypes.sizeof(INPUT), ctypes.sizeof(KEYBDINPUT)
+
+
+def expected_input_struct_sizes() -> tuple:
+    """What Windows expects on this platform: 40/24 on 64-bit, 28/16 on 32-bit."""
+    return (40, 24) if ctypes.sizeof(ctypes.c_void_p) == 8 else (28, 16)
+
+
+def describe_input_structs() -> str:
+    """One line saying whether the structures are the size Windows demands."""
+    size_input, size_key = input_struct_sizes()
+    want_input, want_key = expected_input_struct_sizes()
+    line = (f"key structs: INPUT {size_input} bytes, KEYBDINPUT {size_key} bytes "
+            f"(Windows expects {want_input} and {want_key})")
+    if (size_input, size_key) != (want_input, want_key):
+        line += "  <-- WRONG SIZE: Windows will refuse the keys"
+    return line
+
+
+def last_error_code() -> int:
+    """GetLastError where ctypes can give it; 0 anywhere else, so the log still prints."""
+    getter = getattr(ctypes, "get_last_error", None)
+    return int(getter()) if getter is not None else 0
+
+
+def load_user32():
+    """user32 with the two functions we use, declared properly."""
+    if sys.platform != "win32":
+        raise RuntimeError("sending keys needs Windows")
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendInput.argtypes = (UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+    user32.SendInput.restype = UINT
+    user32.keybd_event.argtypes = (ctypes.c_ubyte, ctypes.c_ubyte, DWORD, ULONG_PTR)
+    user32.keybd_event.restype = None
+    return user32
+
+
 class SendInputBackend(KeyBackend):
     """SendInput, in scancodes: the path games actually read.
 
     Scancodes rather than virtual keys, because DirectInput games read the
-    scancode and ignore the virtual key.
+    scancode and ignore the virtual key. If SendInput refuses the structure for
+    any reason, the same key goes out through keybd_event instead and the log
+    says which one is being used, so a silent failure is impossible.
     """
 
     name = "sendinput"
-    KEYEVENTF_KEYUP = 0x0002
-    KEYEVENTF_SCANCODE = 0x0008
-    INPUT_KEYBOARD = 1
 
-    def __init__(self, mode: str = KEY_SEND_MODE):
-        if sys.platform != "win32":
-            raise RuntimeError("sending keys needs Windows")
-        from ctypes import wintypes
-
+    def __init__(self, mode: str = KEY_SEND_MODE, user32=None):
         self.mode = mode if mode in ("scancode", "vk") else "scancode"
+        self._user32 = user32 if user32 is not None else load_user32()
+        self.method = "sendinput"
+        self.sent = 0
+        self.fallbacks = 0
+        self.last_error = None
+        self._announced = False
 
-        class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
-                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
-                        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
-
-        class _INPUTUNION(ctypes.Union):
-            _fields_ = [("ki", KEYBDINPUT)]
-
-        class INPUT(ctypes.Structure):
-            _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-        self._KEYBDINPUT = KEYBDINPUT
-        self._INPUT = INPUT
-        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-        self._user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT),
-                                           ctypes.c_int)
-        self._user32.SendInput.restype = wintypes.UINT
-
-    def _send(self, inp) -> None:
-        sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
-        if sent != 1:
-            raise OSError(f"SendInput failed (error {ctypes.get_last_error()})")
-
-    def _send_key(self, key: str, up: bool) -> None:
+    def codes_for(self, key: str, up: bool) -> tuple:
+        """(wScan, wVk, dwFlags) for one key press or release."""
         name = key.lower()
         if name not in SCANCODES:
             raise ValueError(f"unknown key: {key}")
-        flags = self.KEYEVENTF_KEYUP if up else 0
+        flags = KEYEVENTF_KEYUP if up else 0
         if self.mode == "scancode":
-            scan, vk = SCANCODES[name], 0
-            flags |= self.KEYEVENTF_SCANCODE
-        else:
-            scan, vk = 0, VK_CODES[name]
-        inp = self._INPUT(type=self.INPUT_KEYBOARD)
-        inp.u.ki = self._KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
-                                    dwExtraInfo=None)
-        self._send(inp)
+            return SCANCODES[name], 0, flags | KEYEVENTF_SCANCODE
+        return 0, VK_CODES[name], flags
+
+    def build_input(self, key: str, up: bool):
+        scan, vk, flags = self.codes_for(key, up)
+        inp = INPUT(type=INPUT_KEYBOARD)
+        inp.u.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+        return inp
+
+    def _send_key(self, key: str, up: bool) -> None:
+        scan, vk, flags = self.codes_for(key, up)
+        if self.method == "sendinput":
+            inp = self.build_input(key, up)
+            sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+            if sent == 1:
+                self.sent += 1
+                if not self._announced:
+                    self._announced = True
+                    print(f"[webswing] keys are going out through SendInput "
+                          f"({describe_input_structs()})", flush=True)
+                return
+            self.last_error = last_error_code()
+            self.method = "keybd_event"
+            print(f"[webswing] SendInput refused the key (error {self.last_error}); "
+                  f"using keybd_event instead. {describe_input_structs()}",
+                  file=sys.stderr, flush=True)
+        self._user32.keybd_event(vk, scan, flags, 0)
+        self.fallbacks += 1
+        if not self._announced:
+            self._announced = True
+            print("[webswing] keys are going out through keybd_event", flush=True)
 
     def press(self, key: str) -> None:
         self._send_key(key, up=False)
@@ -1067,11 +1151,12 @@ class CommandLog:
 
 
 def render_preview(frame, read=None, state: str = HandState.OFF,
-                   last_command: str = "NOTHING", fps=None, note=""):
+                   last_command: str = "NOTHING", fps=None, note="", keys=""):
     """Draw one preview image. Pure: takes a frame, returns an image, no window.
 
     The camera picture with the hand's landmarks on it, the state the hand is
     being read as, and one big line with the last thing that was sent to the game.
+    `keys` is the small line that says which Windows call is carrying the keys.
     """
     import cv2
 
@@ -1098,6 +1183,14 @@ def render_preview(frame, read=None, state: str = HandState.OFF,
     if fps:
         cv2.putText(canvas, f"{fps:4.1f} fps", (PREVIEW_WIDTH - 74, 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA)
+
+    # just under it: which call is carrying the keys, and how many have gone out
+    if keys:
+        (keys_w, keys_h), _keys_base = cv2.getTextSize(
+            keys, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        cv2.rectangle(canvas, (4, 34), (14 + keys_w, 44 + keys_h), (28, 28, 28), -1)
+        cv2.putText(canvas, keys, (9, 40 + keys_h), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42, (170, 170, 170), 1, cv2.LINE_AA)
 
     # bottom bar: what the hand is being read as
     cv2.rectangle(canvas, (0, PREVIEW_HEIGHT - 26), (PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -1220,6 +1313,15 @@ class PreviewWindow:
 # The loop
 # ---------------------------------------------------------------------------
 
+def keys_line(backend) -> str:
+    """The small preview line: which call carries the keys, and how many went out."""
+    method = getattr(backend, "method", None) or getattr(backend, "name", "keys")
+    sent = getattr(backend, "sent", None)
+    if sent is None:
+        return f"keys: {method}"
+    return f"keys: {method}   sent {sent}"
+
+
 def rejection_reason(machine, read) -> str:
     """Why this frame did not move the state. Only asked for under --debug."""
     if not read.hand_present:
@@ -1305,7 +1407,8 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
             key = preview.show(render_preview(
                 frame, read, state, commands.last,
                 fps=getattr(camera, "fps", None),
-                note="" if read.hand_present else "no hand in view"))
+                note="" if read.hand_present else "no hand in view",
+                keys=keys_line(keys)))
             if key in (ord("q"), 27):
                 stop.set()
 
@@ -1351,6 +1454,7 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
+    print(f"[webswing] {describe_input_structs()}")
     try:
         backend = make_backend(args)
     except Exception as exc:

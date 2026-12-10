@@ -6,6 +6,7 @@ frame sequences, and the key router on its real thread. The one thing that
 cannot be tested here is a real keyboard in a real game.
 """
 
+import ctypes
 import io
 import math
 import os
@@ -600,6 +601,117 @@ class TestLoopWiring(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The Win32 input structures: the bug that made v4.1 send nothing
+# ---------------------------------------------------------------------------
+
+class FakeUser32:
+    """Stands in for user32: records what would have been sent."""
+
+    def __init__(self, send_result=1):
+        self.send_result = send_result
+        self.sends = []          # the size passed as cbSize, per call
+        self.keybd = []          # (wVk, wScan, dwFlags, dwExtraInfo)
+        self.SendInput = self._send_input
+
+    def _send_input(self, count, pointer, size):
+        self.sends.append((count, size))
+        return self.send_result
+
+    def keybd_event(self, vk, scan, flags, extra):
+        self.keybd.append((vk, scan, flags, extra))
+
+
+class TestInputStructures(unittest.TestCase):
+    def test_the_structures_are_the_size_windows_demands(self):
+        size_input, size_key = ws.input_struct_sizes()
+        self.assertEqual((size_input, size_key), ws.expected_input_struct_sizes())
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(size_input, 40)
+            self.assertEqual(size_key, 24)
+
+    def test_the_field_offsets_are_what_windows_expects(self):
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            self.skipTest("32-bit layout")
+        self.assertEqual(ws.INPUT.u.offset, 8)
+        self.assertEqual(ws.KEYBDINPUT.dwExtraInfo.offset, 16)
+
+    def test_the_union_holds_every_member_of_the_real_union(self):
+        names = {field[0] for field in ws.INPUTUNION._fields_}
+        self.assertEqual(names, {"ki", "mi", "hi"},
+                         "the union size sets the size of INPUT")
+
+    def test_a_union_of_only_the_keyboard_part_is_too_small(self):
+        """This is exactly what v4.1 did, and why SendInput said error 87."""
+
+        class OnlyKeyboard(ctypes.Union):
+            _fields_ = [("ki", ws.KEYBDINPUT)]
+
+        class BrokenInput(ctypes.Structure):
+            _fields_ = [("type", ws.DWORD), ("u", OnlyKeyboard)]
+
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(BrokenInput), 32)
+            self.assertNotEqual(ctypes.sizeof(BrokenInput),
+                                ws.expected_input_struct_sizes()[0])
+
+    def test_the_startup_line_says_the_sizes(self):
+        line = ws.describe_input_structs()
+        self.assertIn("INPUT 40 bytes", line)
+        self.assertIn("KEYBDINPUT 24 bytes", line)
+        self.assertNotIn("WRONG", line)
+
+
+class TestSendInputBackend(unittest.TestCase):
+    def test_a_good_structure_sends_at_the_right_size(self):
+        api = FakeUser32(send_result=1)
+        backend = ws.SendInputBackend(user32=api)
+        backend.press("space")
+        self.assertEqual(api.sends, [(1, 40)])
+        self.assertEqual(api.keybd, [])
+        self.assertEqual(backend.method, "sendinput")
+        self.assertEqual(backend.sent, 1)
+
+    def test_the_scancode_and_flags_are_right(self):
+        backend = ws.SendInputBackend(user32=FakeUser32())
+        cases = {
+            ("space", False): (0x39, 0, 0x0008),
+            ("space", True): (0x39, 0, 0x000A),
+            ("shift", False): (0x2A, 0, 0x0008),
+            ("shift", True): (0x2A, 0, 0x000A),
+            ("w", False): (0x11, 0, 0x0008),
+        }
+        for (key, up), want in cases.items():
+            scan, vk, flags = backend.codes_for(key, up)
+            self.assertEqual((scan, vk, flags), want, f"{key} up={up}")
+            built = backend.build_input(key, up)
+            self.assertEqual(built.type, ws.INPUT_KEYBOARD)
+            self.assertEqual((built.u.ki.wScan, built.u.ki.wVk, built.u.ki.dwFlags), want)
+
+    def test_a_refused_send_falls_back_to_keybd_event_and_says_so(self):
+        api = FakeUser32(send_result=0)
+        backend = ws.SendInputBackend(user32=api)
+        backend.press("space")
+        self.assertEqual(backend.method, "keybd_event")
+        self.assertEqual(backend.fallbacks, 1)
+        self.assertEqual(api.keybd, [(0, 0x39, 0x0008, 0)])
+        backend.release("space")
+        self.assertEqual(api.keybd[-1], (0, 0x39, 0x000A, 0))
+        self.assertEqual(len(api.sends), 1, "SendInput is not retried once it has failed")
+
+    def test_vk_mode_uses_virtual_keys(self):
+        backend = ws.SendInputBackend(mode="vk", user32=FakeUser32())
+        self.assertEqual(backend.codes_for("space", False), (0, 0x20, 0))
+        self.assertEqual(backend.codes_for("w", True), (0, 0x57, 0x0002))
+
+    def test_an_unknown_key_is_refused_before_anything_is_sent(self):
+        api = FakeUser32()
+        backend = ws.SendInputBackend(user32=api)
+        with self.assertRaises(ValueError):
+            backend.press("q")
+        self.assertEqual(api.sends, [])
+
+
+# ---------------------------------------------------------------------------
 # The preview and the log
 # ---------------------------------------------------------------------------
 
@@ -754,8 +866,8 @@ class TestScope(unittest.TestCase):
             self.source = fh.read()
         self.lower = code_only(self.source)
 
-    def test_version_is_4_1(self):
-        self.assertEqual(ws.VERSION, "4.1")
+    def test_version_is_4_2(self):
+        self.assertEqual(ws.VERSION, "4.2")
 
     def test_there_is_no_focus_check_left(self):
         for needle in ("getforegroundwindow", "getactivewindow", "game_is_focused",
@@ -766,10 +878,26 @@ class TestScope(unittest.TestCase):
         for needle in ("hotkey", "wh_keyboard_ll", "registerhotkey", "hotkeylistener"):
             self.assertNotIn(needle, self.lower, needle)
 
+    def test_the_preview_says_which_call_carries_the_keys(self):
+        backend = ws.SendInputBackend(user32=FakeUser32(send_result=1))
+        self.assertEqual(ws.keys_line(backend), "keys: sendinput   sent 0")
+        backend.press("space")
+        self.assertEqual(ws.keys_line(backend), "keys: sendinput   sent 1")
+        refused = ws.SendInputBackend(user32=FakeUser32(send_result=0))
+        refused.press("space")
+        self.assertEqual(ws.keys_line(refused), "keys: keybd_event   sent 0")
+        image = ws.render_preview(scene(), None, ws.HandState.OFF, "NOTHING",
+                                  keys=ws.keys_line(backend))
+        self.assertEqual(image.shape[2], 3, "the key line draws without breaking the frame")
+        self.assertIsNotNone(image)
+
     def test_the_other_features_are_gone(self):
+        # MOUSEINPUT is only there so the INPUT union has the size Windows wants;
+        # nothing ever reads the mouse. Strip it before looking for the old features.
+        text = self.lower.replace("mouseinput", "")
         for needle in ("crawl", "dive", "lookpilot", "cameralook", "swipe",
                        "swinghand", "swipedown", "cursorwatcher", "mouse"):
-            self.assertNotIn(needle, self.lower, needle)
+            self.assertNotIn(needle, text, needle)
 
     def test_the_only_window_is_the_small_preview_and_it_is_optional(self):
         self.assertEqual(self.lower.count("namedwindow"), 1, "one window, created once")

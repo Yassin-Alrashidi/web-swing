@@ -88,7 +88,8 @@ def main(argv=None):
     for name, read, note in cases:
         state = state_of(read) if read is not None else ws.HandState.OFF
         image = ws.render_preview(scene(), read, state, command_for(state),
-                                  fps=29.7, note=note)
+                                  fps=29.7, note=note,
+                                  keys="keys: sendinput   sent 3")
         path = os.path.join(out, name)
         cv2.imwrite(path, image)
         pitch = "" if read is None or read.pitch is None else f"{read.pitch:.0f} deg"
