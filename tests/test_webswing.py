@@ -25,7 +25,8 @@ sys.path.insert(0, HERE)
 import webswing as ws
 import real_hand_fixtures as fx
 
-SOURCE_PATH = os.path.join(os.path.dirname(HERE), "webswing.py")
+ROOT = os.path.dirname(HERE)
+SOURCE_PATH = os.path.join(ROOT, "webswing.py")
 WALK, RUN, WEB, OFF = ws.HandState.WALK, ws.HandState.RUN, ws.HandState.WEB, ws.HandState.OFF
 
 # what each state holds down, not counting the jump, which is only ever a tap
@@ -895,6 +896,44 @@ class TestLightness(unittest.TestCase):
         self.assertIn("analysis 14.0 fps", line)
         self.assertIn("6.3 ms per frame", line)
         self.assertIn("camera   -  fps", ws.perf_line(None, 0, 1.0, 0.0))
+
+
+class TestDoubleClickFiles(unittest.TestCase):
+    """The two extra .bat files: he double-clicks, nothing to type."""
+
+    def read(self, name):
+        with open(os.path.join(ROOT, name), "rb") as fh:
+            return fh.read()
+
+    def test_both_files_are_in_the_folder_beside_run_bat(self):
+        for name in ("run-lite.bat", "run-nopreview.bat", "run.bat"):
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, name)), name)
+
+    def test_they_are_windows_batch_files_not_text_files(self):
+        for name in ("run-lite.bat", "run-nopreview.bat"):
+            raw = self.read(name)
+            self.assertTrue(raw.startswith(b"@echo off"), name)
+            self.assertIn(b"\r\n", raw, f"{name} must use Windows line endings")
+
+    def test_the_lite_one_starts_the_program_with_lite(self):
+        text = self.read("run-lite.bat").decode("ascii")
+        self.assertIn('call "%~dp0run.bat" --lite %*', text)
+        self.assertNotIn("--no-preview", text)
+
+    def test_the_no_preview_one_starts_the_program_without_the_window(self):
+        text = self.read("run-nopreview.bat").decode("ascii")
+        self.assertIn('call "%~dp0run.bat" --no-preview %*', text)
+        self.assertNotIn("--lite", text)
+
+    def test_run_bat_passes_its_arguments_on_to_the_program(self):
+        text = self.read("run.bat").decode("ascii")
+        self.assertIn("stage.py", text)
+        self.assertIn("%*", text, "the flags would never reach webswing.py")
+
+    def test_the_flags_they_pass_are_real_flags(self):
+        parser = ws.build_parser()
+        self.assertTrue(parser.parse_args(["--lite"]).lite)
+        self.assertTrue(parser.parse_args(["--no-preview"]).no_preview)
 
 
 class TestThePreset(unittest.TestCase):
