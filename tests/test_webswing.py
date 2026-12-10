@@ -6,6 +6,7 @@ directly. The landmark fixtures are real hand poses captured from photographs.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -21,6 +22,7 @@ sys.path.insert(0, HERE)
 
 import webswing as ws
 import real_hand_fixtures as fx
+import stage as staging
 
 
 # ---------------------------------------------------------------------------
@@ -1266,6 +1268,21 @@ class TestSummary(unittest.TestCase):
         for line in ws.summary_lines(3, 1, 5):
             self.assertNotIn("\u2014", line)
 
+    def test_a_console_that_cannot_encode_arabic_does_not_crash(self):
+        class Picky:
+            def __init__(self):
+                self.written = []
+            def write(self, text):
+                if any(ord(c) > 127 for c in text):
+                    raise UnicodeEncodeError("cp1252", text, 0, 1, "no")
+                self.written.append(text)
+            def flush(self):
+                pass
+        stream = Picky()
+        ws.safe_print("قفلت بعد 3 سوينج", stream=stream)
+        self.assertTrue(stream.written, "something should still be printed")
+        self.assertNotIn("سوينج", "".join(stream.written))
+
     def test_durations(self):
         self.assertEqual(ws.arabic_duration(30), "30 ثانية")
         self.assertEqual(ws.arabic_duration(60), "دقيقة و0 ثانية")
@@ -1529,6 +1546,309 @@ class TestCloseModelWhenIdle(unittest.TestCase):
         holder = self.FakeHolder()
         self.assertTrue(ws.close_model_when_idle(holder, None))
         self.assertTrue(holder.closed)
+
+
+# ---------------------------------------------------------------------------
+# the launcher: MediaPipe cannot read a non-ASCII path
+# ---------------------------------------------------------------------------
+
+class TestStagingPaths(unittest.TestCase):
+    def test_ascii_is_ascii(self):
+        self.assertTrue(staging.is_ascii_path("C:\\Users\\DELL\\AppData\\Local\\WebSwing"))
+        self.assertTrue(staging.is_ascii_path("/tmp/WebSwing"))
+
+    def test_arabic_anywhere_is_not(self):
+        self.assertFalse(staging.is_ascii_path(
+            "C:\\Users\\DELL\\OneDrive\\Desktop\\Projects\\العاب\\web-swing"))
+        self.assertFalse(staging.is_ascii_path("/tmp/أ/game"))
+
+    def test_arabic_in_a_parent_counts(self):
+        self.assertFalse(staging.is_ascii_path("C:\\مشروع\\web-swing\\models"))
+
+    def test_empty_is_ascii(self):
+        self.assertTrue(staging.is_ascii_path(""))
+
+    def test_a_path_like_object_works(self):
+        import pathlib
+        self.assertTrue(staging.is_ascii_path(pathlib.PurePath("/tmp/x")))
+
+
+class TestStagingRoot(unittest.TestCase):
+    def env(self, **kw):
+        base = {"LOCALAPPDATA": os.path.join("srv", "local"),
+                "PROGRAMDATA": os.path.join("srv", "programdata"),
+                "TEMP": os.path.join("srv", "temp")}
+        base.update(kw)
+        return base
+
+    def test_local_app_data_is_used_when_it_is_ascii(self):
+        root, note = staging.pick_root(self.env(), can_write=lambda p: True)
+        self.assertEqual(root, os.path.join("srv", "local", "WebSwing"))
+        self.assertEqual(note, "")
+
+    def test_an_arabic_local_app_data_falls_back_to_program_data(self):
+        root, note = staging.pick_root(
+            self.env(LOCALAPPDATA=os.path.join("srv", "ملفات")),
+            can_write=lambda p: True)
+        self.assertEqual(root, os.path.join("srv", "programdata", "WebSwing"))
+        self.assertIn("non-ASCII", note)
+
+    def test_an_unwritable_local_app_data_falls_back(self):
+        root, note = staging.pick_root(
+            self.env(), can_write=lambda p: "programdata" in p)
+        self.assertEqual(root, os.path.join("srv", "programdata", "WebSwing"))
+        self.assertIn("not writable", note)
+
+    def test_everything_arabic_falls_back_to_temp(self):
+        root, note = staging.pick_root(
+            self.env(LOCALAPPDATA=os.path.join("srv", "عربي"),
+                     PROGRAMDATA=os.path.join("srv", "بيانات")),
+            can_write=lambda p: True)
+        self.assertEqual(root, os.path.join("srv", "temp", "WebSwing"))
+        self.assertTrue(staging.is_ascii_path(root))
+
+    def test_nothing_usable_raises_with_a_readable_message(self):
+        with self.assertRaises(RuntimeError) as caught:
+            staging.pick_root(self.env(LOCALAPPDATA=os.path.join("srv", "ع"),
+                                       PROGRAMDATA=os.path.join("srv", "ع"),
+                                       TEMP=os.path.join("srv", "ع")),
+                              can_write=lambda p: True)
+        self.assertIn("no usable staging folder", str(caught.exception))
+
+    def test_no_windows_default_is_invented_off_windows(self):
+        if os.name == "nt":
+            self.skipTest("this is the Windows case")
+        roots = staging._candidate_roots({"LOCALAPPDATA": os.path.join("srv", "ع"),
+                                          "TEMP": os.path.join("srv", "temp")})
+        self.assertFalse(any("ProgramData" in r for r in roots),
+                         "a Windows-only default must not be invented here")
+
+    def test_a_real_arabic_folder_is_refused_and_an_ascii_one_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arabic = os.path.join(tmp, "العاب سوينج")
+            ascii_dir = os.path.join(tmp, "games")
+            os.makedirs(arabic)
+            os.makedirs(ascii_dir)
+            env = {"LOCALAPPDATA": arabic, "PROGRAMDATA": ascii_dir, "TEMP": tmp}
+            root, note = staging.pick_root(env)
+            self.assertTrue(staging.is_ascii_path(root))
+            self.assertTrue(root.startswith(ascii_dir))
+
+
+class TestStagingCopy(unittest.TestCase):
+    def make_source(self, tmp, name="web-swing"):
+        source = os.path.join(tmp, name)
+        os.makedirs(os.path.join(source, "models"))
+        os.makedirs(os.path.join(source, "assets"))
+        with open(os.path.join(source, "webswing.py"), "w", encoding="utf-8") as f:
+            f.write("FUN = True\n")
+        with open(os.path.join(source, "requirements.txt"), "w", encoding="utf-8") as f:
+            f.write("numpy\n")
+        with open(os.path.join(source, "models", "hand_landmarker.task"), "wb") as f:
+            f.write(b"model-bytes")
+        with open(os.path.join(source, "assets", "combo.png"), "wb") as f:
+            f.write(b"png")
+        return source
+
+    def test_an_arabic_folder_with_a_space_stages_to_an_ascii_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_source(tmp, "مشروعي الجديد")
+            root = os.path.join(tmp, "WebSwing")
+            copied = staging.stage_app(source, root)
+            app = os.path.join(root, "app")
+            self.assertTrue(staging.is_ascii_path(app))
+            self.assertEqual(sorted(copied),
+                             ["assets", "models", "requirements.txt", "webswing.py"])
+            self.assertTrue(os.path.isfile(os.path.join(app, "webswing.py")))
+            self.assertTrue(os.path.isfile(os.path.join(app, "models",
+                                                        "hand_landmarker.task")))
+            self.assertTrue(os.path.isfile(os.path.join(app, "assets", "combo.png")))
+
+    def test_an_ascii_folder_stages_the_same_way(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_source(tmp, "web-swing")
+            root = os.path.join(tmp, "WebSwing")
+            staging.stage_app(source, root)
+            self.assertTrue(os.path.isfile(os.path.join(root, "app", "webswing.py")))
+
+    def test_a_stale_staged_copy_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_source(tmp)
+            root = os.path.join(tmp, "WebSwing")
+            staging.stage_app(source, root)
+            staged = os.path.join(root, "app", "webswing.py")
+            with open(os.path.join(source, "webswing.py"), "w", encoding="utf-8") as f:
+                f.write("FUN = False  # he edited his config\n")
+            staging.stage_app(source, root)
+            with open(staged, encoding="utf-8") as f:
+                self.assertIn("he edited his config", f.read())
+
+    def test_a_missing_item_does_not_wipe_the_staged_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_source(tmp)
+            root = os.path.join(tmp, "WebSwing")
+            staging.stage_app(source, root)
+            shutil.rmtree(os.path.join(source, "models"))
+            copied = staging.stage_app(source, root)
+            self.assertNotIn("models", copied)
+            self.assertTrue(os.path.isfile(os.path.join(root, "app", "models",
+                                                        "hand_landmarker.task")))
+
+    def test_no_webswing_py_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = os.path.join(tmp, "empty")
+            os.makedirs(empty)
+            with self.assertRaises(FileNotFoundError) as caught:
+                staging.stage_app(empty, os.path.join(tmp, "WebSwing"))
+            self.assertIn("unzip the whole folder", str(caught.exception))
+
+    def test_the_copy_list_is_what_mediapipe_needs(self):
+        self.assertIn("webswing.py", staging.STAGE_ITEMS)
+        self.assertIn("models", staging.STAGE_ITEMS)
+        self.assertIn("assets", staging.STAGE_ITEMS)
+
+
+class TestStagingRun(unittest.TestCase):
+    def test_the_venv_is_created_once_and_reused(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            def runner(argv):
+                calls.append(argv)
+                target = staging.venv_python(tmp)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write("")
+                return 0
+            first = staging.ensure_venv(tmp, "C:\\Python\\python.exe", runner=runner)
+            second = staging.ensure_venv(tmp, "C:\\Python\\python.exe", runner=runner)
+            self.assertEqual(first, second)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-m", calls[0])
+            self.assertIn("venv", calls[0])
+
+    def test_a_failed_venv_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError) as caught:
+                staging.ensure_venv(tmp, "python", runner=lambda argv: 1)
+            self.assertIn("could not create", str(caught.exception))
+
+    def test_deps_are_installed_only_when_missing(self):
+        calls = []
+        ok = staging.ensure_deps("py.exe", "req.txt",
+                                 runner=lambda argv: calls.append(argv) or 0)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-c", calls[0])
+
+        calls = []
+        results = iter([1, 0, 0])
+        staging.ensure_deps("py.exe", "req.txt",
+                            runner=lambda argv: calls.append(argv) or next(results))
+        self.assertEqual(len(calls), 3, "import, install, then confirm the import")
+        self.assertIn("pip", calls[1])
+        self.assertIn("install", calls[1])
+
+    def test_pip_is_not_silenced_so_he_can_see_it_working(self):
+        calls = []
+        results = iter([1, 0, 0])
+        staging.ensure_deps("py.exe", "req.txt",
+                            runner=lambda argv: calls.append(argv) or next(results))
+        self.assertNotIn("--quiet", calls[1])
+
+    def test_the_first_install_is_announced_before_pip_runs(self):
+        order = []
+        results = iter([1, 0, 0])
+        staging.ensure_deps("py.exe", "req.txt",
+                            runner=lambda argv: order.append("run") or next(results),
+                            on_first_install=lambda: order.append("announce"))
+        self.assertEqual(order, ["run", "announce", "run", "run"],
+                         "the message must come after the import check and before pip")
+
+    def test_no_announcement_when_the_packages_are_already_there(self):
+        told = []
+        staging.ensure_deps("py.exe", "req.txt", runner=lambda argv: 0,
+                            on_first_install=lambda: told.append(1))
+        self.assertEqual(told, [])
+
+    def test_a_failed_install_is_reported(self):
+        results = iter([1, 1])
+        with self.assertRaises(RuntimeError) as caught:
+            staging.ensure_deps("py.exe", "req.txt",
+                                runner=lambda argv: next(results))
+        self.assertIn("internet", str(caught.exception))
+
+    def test_pip_that_lies_is_caught(self):
+        # pip returns 0 but the import still fails
+        results = iter([1, 0, 1])
+        with self.assertRaises(staging.DepsError) as caught:
+            staging.ensure_deps("py.exe", "req.txt",
+                                runner=lambda argv: next(results))
+        self.assertIn("cannot be imported", str(caught.exception))
+
+    def test_a_half_built_environment_is_removed_not_inherited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = os.path.join(tmp, staging.VENV_DIR_NAME)
+            os.makedirs(os.path.dirname(staging.venv_python(tmp)), exist_ok=True)
+            with open(staging.venv_python(tmp), "w", encoding="utf-8") as f:
+                f.write("")
+            results = iter([1, 1])          # import fails, pip fails
+            with self.assertRaises(RuntimeError) as caught:
+                staging.prepare_environment(
+                    tmp, "python", "req.txt",
+                    runner=lambda argv: next(results), out=lambda line: None)
+            self.assertIn("removed", str(caught.exception))
+            self.assertFalse(os.path.isdir(venv),
+                             "the wreck must be gone so the next run starts clean")
+
+    def test_a_working_environment_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = os.path.join(tmp, staging.VENV_DIR_NAME)
+            os.makedirs(os.path.dirname(staging.venv_python(tmp)), exist_ok=True)
+            with open(staging.venv_python(tmp), "w", encoding="utf-8") as f:
+                f.write("")
+            python = staging.prepare_environment(tmp, "python", "req.txt",
+                                                runner=lambda argv: 0,
+                                                out=lambda line: None)
+            self.assertEqual(python, staging.venv_python(tmp))
+            self.assertTrue(os.path.isdir(venv))
+
+    def test_a_fresh_environment_is_built_then_announced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            said = []
+            state = {"installed": False}
+            def runner(argv):
+                if argv[1:3] == ["-m", "venv"]:
+                    os.makedirs(os.path.dirname(staging.venv_python(tmp)),
+                                exist_ok=True)
+                    open(staging.venv_python(tmp), "w").close()
+                    return 0
+                if "-c" in argv:
+                    return 0 if state["installed"] else 1
+                said.append("pip")
+                state["installed"] = True
+                return 0
+            python = staging.prepare_environment(tmp, "python", "req.txt",
+                                                runner=runner, out=said.append)
+            self.assertEqual(python, staging.venv_python(tmp))
+            self.assertTrue(any("first run" in str(line) for line in said),
+                            "he must be told the install is happening")
+            self.assertIn("pip", said)
+
+    def test_remove_venv_is_a_no_op_when_there_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(staging.remove_venv(tmp))
+
+    def test_the_app_is_launched_from_the_staged_folder(self):
+        seen = {}
+        def runner(argv, cwd=None):
+            seen["argv"] = argv
+            seen["cwd"] = cwd
+            return 0
+        code = staging.launch("py.exe", "C:\\stage\\app\\webswing.py",
+                              ["--safe"], "C:\\stage\\app", runner=runner)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["argv"][-1], "--safe")
+        self.assertEqual(seen["cwd"], "C:\\stage\\app")
 
 
 class TestModuleSurface(unittest.TestCase):

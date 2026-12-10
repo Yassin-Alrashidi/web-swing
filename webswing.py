@@ -1863,6 +1863,19 @@ def arabic_duration(seconds: float) -> str:
     return f"{minutes} دقايق و{secs} ثانية"
 
 
+def safe_print(text: str, stream=None) -> None:
+    """print() that cannot crash on a console that cannot encode the text.
+
+    The Arabic summary is fine on a Windows console, but a redirected console or
+    an odd code page can raise UnicodeEncodeError, and that must never take the
+    shutdown path down with it.
+    """
+    try:
+        print(text, file=stream)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "replace").decode("ascii"), file=stream)
+
+
 def summary_lines(swings: int, best_combo: int, seconds: float) -> list[str]:
     """The two lines printed when the tool stops. Arabic first, English as a fallback."""
     played = arabic_duration(seconds)
@@ -2254,6 +2267,7 @@ def main(argv=None) -> int:
     if args.safe:
         print("[webswing] safe mode: swing only. No hand camera look, no pointer "
               "watching, no hooks of any kind.")
+    print(f"[webswing] running from {BASE_DIR}")
     print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
     keys_help = "F7 hand camera look   F8 preview on/off   F9 pause/resume   F10 quit"
     if sound is not None:      # muted or not, F6 is the key that changes it
@@ -2336,7 +2350,7 @@ def main(argv=None) -> int:
         if FUN and SESSION_SUMMARY and fun is not None:
             for line in summary_lines(fun.session_swings or machine.fire_count,
                                       fun.best_combo, time.monotonic() - started_at):
-                print(line)
+                safe_print(line)
     return 0
 
 

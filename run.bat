@@ -3,6 +3,10 @@ setlocal
 cd /d "%~dp0"
 title Web Swing
 
+rem This file only starts things. stage.py copies the app into an ASCII folder
+rem (%LOCALAPPDATA%\WebSwing by default) because MediaPipe cannot read a path
+rem with non-English characters in it, then runs it from there.
+
 set "PYEXE="
 where py >nul 2>nul && set "PYEXE=py -3"
 if not defined PYEXE (
@@ -18,29 +22,7 @@ if not defined PYEXE (
     exit /b 1
 )
 
-if not exist ".venv\Scripts\python.exe" (
-    echo First run: creating a local Python environment ^(one time only^)...
-    %PYEXE% -m venv .venv
-    if errorlevel 1 (
-        echo Could not create the environment. Install Python 3.9 or newer and try again.
-        pause
-        exit /b 1
-    )
-)
-
-".venv\Scripts\python.exe" -c "import cv2, mediapipe, numpy" >nul 2>nul
-if errorlevel 1 (
-    echo Installing packages - this happens once and needs internet...
-    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet --upgrade pip
-    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
-    if errorlevel 1 (
-        echo.
-        echo   Package install failed. Check the internet connection and run this again.
-        pause
-        exit /b 1
-    )
-)
-
-".venv\Scripts\python.exe" webswing.py %*
+%PYEXE% "%~dp0stage.py" %*
 echo.
+rem always pause: the session summary is printed on the way out
 pause
