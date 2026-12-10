@@ -1,0 +1,1692 @@
+"""
+Web Swing - hand gestures to Space + Shift and mouse look, for Marvel's
+Spider-Man Remastered.
+
+Right hand, the web-shooter pose (index finger up, pinky up, middle and ring
+folded into the palm): the tool presses Space (jump), waits, then presses Shift
+(web swing) - the same two keys you press by hand.
+
+Left hand, off until F7: relative mouse look. Moving the left palm away from a
+neutral point turns the camera, faster the further it goes, and it always gives
+way to the real mouse.
+
+Hotkeys (work anywhere, including with the game in front):
+    F7   hand camera look on / off
+    F8   show / hide the camera preview
+    F9   pause / resume the whole tool
+    F10  quit
+
+Everything you might want to change lives in the CONFIG block below.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import math
+import os
+import sys
+import threading
+import time
+import urllib.request
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# CONFIG - every tunable number lives here
+# ---------------------------------------------------------------------------
+
+# --- camera ---
+CAMERA_INDEX = 0            # 0 = first webcam. Use --list-cameras to find another.
+FRAME_WIDTH = 640           # what the camera is asked for
+FRAME_HEIGHT = 480
+CAPTURE_FPS = 30            # hard cap on the capture loop (a real sleep, never a spin)
+CAMERA_BACKEND = "dshow"    # "dshow" (Windows, low latency) or "any"
+
+# --- what the hand model sees ---
+INFER_WIDTH = 320           # the frame is downscaled to this before the model runs.
+INFER_HEIGHT = 240          # 320x240 is plenty for hand pose and is the main CPU saving.
+MAX_NUM_HANDS = 1
+MIN_HAND_DETECTION_CONFIDENCE = 0.5
+MIN_HAND_PRESENCE_CONFIDENCE = 0.5
+MIN_TRACKING_CONFIDENCE = 0.5
+
+# --- the keys ---
+SEND_JUMP = True            # False = only press the swing key, jump yourself
+KEY_JUMP = "space"
+KEY_SWING = "shift"
+KEY_SEND_MODE = "scancode"  # "scancode" (works with most games) or "vk"
+JUMP_TO_SWING_DELAY_MS = 220    # Space up -> Shift down (~7 game frames at 30 fps)
+SWING_HOLD_MS = 350             # how long Shift stays down
+TAP_HOLD_MS = 30                # how long Space stays down
+
+# --- left hand: camera look (relative mouse, off until F7) ---
+CAMERA_LOOK_ON_START = False    # off by default: the tool is exactly the swing tool
+LOOK_DEAD_ZONE = 0.06           # fraction of the frame around the neutral point that does nothing
+LOOK_MAX_SPEED = 700.0          # mouse pixels per second at full deflection
+LOOK_CURVE = 1.6                # above 1 = finer control near the centre, like a stick
+LOOK_SMOOTHING = 0.45           # 0 = frozen, 1 = raw and jittery
+LOOK_MAX_STEP = 40              # hard cap on pixels moved in one frame
+LOOK_INVERT_X = True            # a camera image is mirrored relative to you
+LOOK_INVERT_Y = False
+LOOK_RECENTER_AFTER_S = 0.75    # hand out of view this long -> re-centre on return
+LOOK_YIELD_MS = 500             # hand look pauses this long after real mouse movement
+SWAP_HANDEDNESS = True          # the model's left/right labels assume a mirrored image
+
+# --- firing rules ---
+CONFIRM_FRAMES = 2          # consecutive frames that must agree before firing
+COOLDOWN_MS = 600           # minimum gap between two swings
+REARM_FRAMES = 3            # frames without the pose before it can fire again
+
+# --- gesture geometry (degrees / ratios) ---
+EXTENDED_MIN_ANGLE = 150.0  # finger counts as straight above this bend angle at the knuckle
+EXTENDED_MIN_RATIO = 1.10   # tip must be this much further from the wrist than the knuckle
+FOLDED_MAX_ANGLE = 105.0    # finger counts as folded below this bend angle at the knuckle
+FOLDED_MAX_RATIO = 1.02     # or if the tip is no further from the wrist than the knuckle
+MIN_PALM_FRACTION = 0.066   # ignore hands smaller than this fraction of the frame width
+
+# --- focus guard ---
+REQUIRE_GAME_FOCUS = True   # only fire while the game window is in front
+GAME_WINDOW_KEYWORDS = ("spiderman", "spider-man", "marvel's spider")
+
+# --- preview window ---
+SHOW_PREVIEW_ON_START = True
+PREVIEW_SCALE = 1.0
+DRAW_LANDMARKS = True
+MIRROR_PREVIEW = True       # show the preview like a mirror
+FIRE_FLASH_MS = 260         # how long "FIRE" stays on screen
+UI_REFRESH_HZ = 30          # preview redraw rate while the window is visible
+
+# --- hotkeys ---
+HOTKEY_TOGGLE_PREVIEW = "f8"
+HOTKEY_TOGGLE_PAUSE = "f9"
+HOTKEY_QUIT = "f10"
+HOTKEY_TOGGLE_LOOK = "f7"
+
+# --- model ---
+MODEL_FILENAME = os.path.join("models", "hand_landmarker.task")
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/1/hand_landmarker.task")
+
+# ---------------------------------------------------------------------------
+# Hand geometry
+# ---------------------------------------------------------------------------
+
+WRIST = 0
+INDEX_MCP, INDEX_PIP, INDEX_TIP = 5, 6, 8
+MIDDLE_MCP, MIDDLE_PIP, MIDDLE_TIP = 9, 10, 12
+RING_MCP, RING_PIP, RING_TIP = 13, 14, 16
+PINKY_MCP, PINKY_PIP, PINKY_TIP = 17, 18, 20
+
+FINGERS = {
+    "index": (INDEX_MCP, INDEX_PIP, INDEX_TIP),
+    "middle": (MIDDLE_MCP, MIDDLE_PIP, MIDDLE_TIP),
+    "ring": (RING_MCP, RING_PIP, RING_TIP),
+    "pinky": (PINKY_MCP, PINKY_PIP, PINKY_TIP),
+}
+FINGER_ORDER = ("index", "middle", "ring", "pinky")
+
+EXTENDED = "extended"
+FOLDED = "folded"
+AMBIGUOUS = "ambiguous"
+
+
+def _dist(a, b) -> float:
+    return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
+
+
+def _angle_at(a, b, c) -> float:
+    """Angle in degrees at point b, between b->a and b->c. 180 = perfectly straight."""
+    v1x, v1y = float(a[0]) - float(b[0]), float(a[1]) - float(b[1])
+    v2x, v2y = float(c[0]) - float(b[0]), float(c[1]) - float(b[1])
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 0.0
+    cosv = (v1x * v2x + v1y * v2y) / (n1 * n2)
+    return math.degrees(math.acos(max(-1.0, min(1.0, cosv))))
+
+
+def landmarks_to_points(landmarks, frame_w: int, frame_h: int) -> np.ndarray:
+    """Normalized landmarks -> 21x2 pixel coordinates (aspect ratio preserved)."""
+    pts = np.empty((21, 2), dtype=np.float64)
+    for i in range(21):
+        lm = landmarks[i]
+        pts[i, 0] = float(lm.x) * frame_w
+        pts[i, 1] = float(lm.y) * frame_h
+    return pts
+
+
+def finger_state(pts: np.ndarray, finger: str) -> tuple[str, float, float]:
+    """Classify one finger from knuckle geometry. Returns (state, bend_angle, reach_ratio)."""
+    mcp, pip, tip = FINGERS[finger]
+    bend = _angle_at(pts[mcp], pts[pip], pts[tip])
+    d_pip = _dist(pts[WRIST], pts[pip])
+    d_tip = _dist(pts[WRIST], pts[tip])
+    reach = (d_tip / d_pip) if d_pip > 1e-6 else 0.0
+
+    if bend >= EXTENDED_MIN_ANGLE and reach >= EXTENDED_MIN_RATIO:
+        return EXTENDED, bend, reach
+    if bend <= FOLDED_MAX_ANGLE or reach <= FOLDED_MAX_RATIO:
+        return FOLDED, bend, reach
+    return AMBIGUOUS, bend, reach
+
+
+def palm_size(pts: np.ndarray) -> float:
+    """Rough hand size in pixels: wrist to middle knuckle."""
+    return _dist(pts[WRIST], pts[MIDDLE_MCP])
+
+
+class HandVerdict:
+    """Result of reading one frame."""
+
+    __slots__ = ("hand_present", "is_web_shooter", "palm_px", "fingers", "detail")
+
+    def __init__(self, hand_present=False, is_web_shooter=False, palm_px=0.0,
+                 fingers=None, detail=""):
+        self.hand_present = hand_present
+        self.is_web_shooter = is_web_shooter
+        self.palm_px = palm_px
+        self.fingers = fingers or {}
+        self.detail = detail
+
+
+def classify(pts: np.ndarray | None, frame_width: int = FRAME_WIDTH) -> HandVerdict:
+    """Read a hand pose. True only for index up + pinky up + middle and ring folded."""
+    if pts is None or len(pts) < 21:
+        return HandVerdict()
+    size = palm_size(pts)
+    if size < MIN_PALM_FRACTION * frame_width:
+        return HandVerdict(hand_present=True, palm_px=size, detail="hand too far")
+
+    states = {}
+    detail = []
+    for name in FINGER_ORDER:
+        state, bend, reach = finger_state(pts, name)
+        states[name] = state
+        detail.append(f"{name}={state}({bend:.0f}deg,{reach:.2f})")
+
+    web = (states["index"] == EXTENDED
+           and states["pinky"] == EXTENDED
+           and states["middle"] == FOLDED
+           and states["ring"] == FOLDED)
+    return HandVerdict(hand_present=True, is_web_shooter=web, palm_px=size,
+                       fingers=states, detail=" ".join(detail))
+
+
+# ---------------------------------------------------------------------------
+# Firing state machine
+# ---------------------------------------------------------------------------
+
+class GestureStateMachine:
+    """Decides when a gesture becomes one swing.
+
+    Fires on the frame where CONFIRM_FRAMES consecutive frames agree, then
+    ignores everything until COOLDOWN_MS has passed *and* the pose has been
+    released for REARM_FRAMES frames. One gesture can never swing twice.
+    """
+
+    ARMED = "ARMED"
+    COOLDOWN = "COOLDOWN"
+
+    def __init__(self, confirm_frames=CONFIRM_FRAMES, cooldown_ms=COOLDOWN_MS,
+                 rearm_frames=REARM_FRAMES):
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.cooldown_s = max(0.0, float(cooldown_ms) / 1000.0)
+        self.rearm_frames = max(1, int(rearm_frames))
+        self.state = self.ARMED
+        self.confirm_count = 0
+        self.absent_count = 0
+        self.cooldown_until = 0.0
+        self.last_fire_at = -1e9
+        self.fire_count = 0
+
+    def reset(self):
+        self.state = self.ARMED
+        self.confirm_count = 0
+        self.absent_count = 0
+        self.cooldown_until = 0.0
+
+    def cooldown_left(self, now: float) -> float:
+        return max(0.0, self.cooldown_until - now)
+
+    def update(self, gesture_present: bool, now: float) -> bool:
+        """Feed one frame. Returns True on the single frame that should fire."""
+        if self.state == self.COOLDOWN:
+            if gesture_present:
+                self.absent_count = 0
+            else:
+                self.absent_count += 1
+            if now >= self.cooldown_until and self.absent_count >= self.rearm_frames:
+                self.state = self.ARMED
+                self.confirm_count = 0
+                self.absent_count = 0
+            return False
+
+        if not gesture_present:
+            self.confirm_count = 0
+            return False
+
+        self.confirm_count += 1
+        if self.confirm_count >= self.confirm_frames:
+            self.confirm_count = 0
+            self.state = self.COOLDOWN
+            self.cooldown_until = now + self.cooldown_s
+            self.last_fire_at = now
+            self.fire_count += 1
+            return True
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Key sending
+# ---------------------------------------------------------------------------
+
+SCANCODES = {
+    "space": 0x39, "shift": 0x2A, "lshift": 0x2A, "ctrl": 0x1D, "alt": 0x38,
+    "enter": 0x1C, "tab": 0x0F, "esc": 0x01,
+    "q": 0x10, "w": 0x11, "e": 0x12, "r": 0x13, "t": 0x14, "y": 0x15, "u": 0x16,
+    "i": 0x17, "o": 0x18, "p": 0x19, "a": 0x1E, "s": 0x1F, "d": 0x20, "f": 0x21,
+    "g": 0x22, "h": 0x23, "j": 0x24, "k": 0x25, "l": 0x26, "z": 0x2C, "x": 0x2D,
+    "c": 0x2E, "v": 0x2F, "b": 0x30, "n": 0x31, "m": 0x32,
+}
+VK_CODES = {
+    "space": 0x20, "shift": 0x10, "lshift": 0xA0, "ctrl": 0x11, "alt": 0x12,
+    "enter": 0x0D, "tab": 0x09, "esc": 0x1B,
+}
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    VK_CODES[_c] = ord(_c.upper())
+
+
+class KeyBackend:
+    """Interface: press/release a named key."""
+
+    def press(self, key: str) -> None:
+        raise NotImplementedError
+
+    def release(self, key: str) -> None:
+        raise NotImplementedError
+
+    def release_all(self) -> None:
+        pass
+
+
+class RecordingKeyBackend(KeyBackend):
+    """Test double: records events against a clock instead of touching the keyboard."""
+
+    def __init__(self, clock=None):
+        self.events = []
+        self._clock = clock
+
+    def _now(self) -> float:
+        return self._clock.now() if self._clock is not None else 0.0
+
+    def press(self, key):
+        self.events.append((key, "down", self._now()))
+
+    def release(self, key):
+        self.events.append((key, "up", self._now()))
+
+
+class MouseBackend:
+    """Interface: move the pointer by a relative amount, like a real mouse."""
+
+    def move(self, dx: int, dy: int) -> None:
+        raise NotImplementedError
+
+
+class RecordingMouseBackend(MouseBackend):
+    """Test double."""
+
+    def __init__(self):
+        self.moves = []
+
+    def move(self, dx, dy):
+        self.moves.append((dx, dy))
+
+
+class WindowsInputBackend(KeyBackend, MouseBackend):
+    """SendInput for both keys (scancodes) and relative mouse motion.
+
+    Scancodes are the path DirectInput games read; MOUSEEVENTF_MOVE is the same
+    input a real mouse produces, so the game cannot tell the two apart.
+    """
+
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_SCANCODE = 0x0008
+    MOUSEEVENTF_MOVE = 0x0001
+    INPUT_MOUSE = 0
+    INPUT_KEYBOARD = 1
+
+    def __init__(self, mode: str = KEY_SEND_MODE):
+        if sys.platform != "win32":
+            raise RuntimeError("input sending needs Windows")
+        from ctypes import wintypes
+
+        self.mode = mode if mode in ("scancode", "vk") else "scancode"
+        self._held = set()
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                        ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                        ("wParamH", wintypes.WORD)]
+
+        class _INPUTUNION(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+        self._KEYBDINPUT = KEYBDINPUT
+        self._MOUSEINPUT = MOUSEINPUT
+        self._INPUT = INPUT
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT),
+                                           ctypes.c_int)
+        self._user32.SendInput.restype = wintypes.UINT
+
+    def _send(self, inp) -> None:
+        sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        if sent != 1:
+            raise OSError(f"SendInput failed (error {ctypes.get_last_error()})")
+
+    def _send_key(self, key: str, up: bool) -> None:
+        name = key.lower()
+        if name not in SCANCODES and name not in VK_CODES:
+            raise ValueError(f"unknown key: {key}")
+        flags = self.KEYEVENTF_KEYUP if up else 0
+        if self.mode == "scancode":
+            scan, vk = SCANCODES.get(name, 0), 0
+            flags |= self.KEYEVENTF_SCANCODE
+        else:
+            scan, vk = 0, VK_CODES.get(name, 0)
+        inp = self._INPUT(type=self.INPUT_KEYBOARD)
+        inp.u.ki = self._KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
+                                    dwExtraInfo=None)
+        self._send(inp)
+        if up:
+            self._held.discard(name)
+        else:
+            self._held.add(name)
+
+    def press(self, key: str) -> None:
+        self._send_key(key, up=False)
+
+    def release(self, key: str) -> None:
+        self._send_key(key, up=True)
+
+    def move(self, dx: int, dy: int) -> None:
+        dx, dy = int(dx), int(dy)
+        if dx == 0 and dy == 0:
+            return
+        inp = self._INPUT(type=self.INPUT_MOUSE)
+        inp.u.mi = self._MOUSEINPUT(dx=dx, dy=dy, mouseData=0,
+                                    dwFlags=self.MOUSEEVENTF_MOVE, time=0,
+                                    dwExtraInfo=None)
+        self._send(inp)
+
+    def release_all(self) -> None:
+        for name in list(self._held):
+            try:
+                self._send_key(name, up=True)
+            except OSError:
+                pass
+
+
+class KeySequencer:
+    """Runs the jump-then-swing sequence on its own thread so nothing waits on it."""
+
+    def __init__(self, backend: KeyBackend, sleep_fn=time.sleep,
+                 jump_key: str = KEY_JUMP, swing_key: str = KEY_SWING,
+                 delay_ms: int = JUMP_TO_SWING_DELAY_MS, hold_ms: int = SWING_HOLD_MS,
+                 tap_ms: int = TAP_HOLD_MS, send_jump: bool = SEND_JUMP):
+        self.backend = backend
+        self._sleep = sleep_fn
+        self.jump_key = jump_key
+        self.swing_key = swing_key
+        self.delay_s = delay_ms / 1000.0
+        self.hold_s = hold_ms / 1000.0
+        self.tap_s = tap_ms / 1000.0
+        self.send_jump = send_jump
+        self._lock = threading.Lock()
+        self._pending = False
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="key-sequencer", daemon=True)
+        self.last_duration = 0.0
+
+    def start(self):
+        self._thread.start()
+
+    def fire(self) -> bool:
+        """Ask for one swing. Returns False if one is already waiting."""
+        with self._lock:
+            if self._pending:
+                return False
+            self._pending = True
+        self._wake.set()
+        return True
+
+    def run_sequence(self):
+        """The actual key sequence, timed by whatever sleep function was injected."""
+        t0 = time.monotonic()
+        if self.send_jump:
+            self.backend.press(self.jump_key)
+            self._sleep(self.tap_s)
+            self.backend.release(self.jump_key)
+            self._sleep(self.delay_s)
+        self.backend.press(self.swing_key)
+        self._sleep(self.hold_s)
+        self.backend.release(self.swing_key)
+        self.last_duration = time.monotonic() - t0
+
+    def _run(self):
+        while not self._stop.is_set():
+            if not self._wake.wait(timeout=0.1):
+                continue
+            self._wake.clear()
+            with self._lock:
+                self._pending = False
+            try:
+                self.run_sequence()
+            except Exception as exc:  # a send error must never kill the thread
+                print(f"[webswing] key sequence failed: {exc}", file=sys.stderr)
+                try:
+                    self.backend.release_all()
+                except Exception:
+                    pass
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+        try:
+            self.backend.release_all()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Foreground window guard
+# ---------------------------------------------------------------------------
+
+def _normalize_title(text: str) -> str:
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+def title_matches(title: str, keywords=GAME_WINDOW_KEYWORDS) -> bool:
+    if not title:
+        return False
+    norm = _normalize_title(title)
+    for kw in keywords:
+        nkw = _normalize_title(kw)
+        if nkw and nkw in norm:
+            return True
+    return False
+
+
+def foreground_window_title() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 2)
+        user32.GetWindowTextW(hwnd, buf, length + 2)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def game_is_focused(keywords=GAME_WINDOW_KEYWORDS) -> bool:
+    return title_matches(foreground_window_title(), keywords)
+
+
+# ---------------------------------------------------------------------------
+# Global hotkeys
+# ---------------------------------------------------------------------------
+
+class HotkeyBackend:
+    """Interface over a system-wide key listener."""
+
+    def add(self, key: str, callback) -> object:
+        raise NotImplementedError
+
+    def remove(self, handle) -> None:
+        raise NotImplementedError
+
+
+class KeyboardLibraryBackend(HotkeyBackend):
+    """The `keyboard` package: a low-level hook on its own thread, no window needed."""
+
+    def __init__(self):
+        import keyboard  # imported late so the module loads without it
+        self._keyboard = keyboard
+
+    def add(self, key: str, callback):
+        return self._keyboard.add_hotkey(key, callback, suppress=False)
+
+    def remove(self, handle) -> None:
+        try:
+            self._keyboard.remove_hotkey(handle)
+        except (KeyError, ValueError):
+            pass
+
+
+class HotkeyListener:
+    """Binds F8/F9/F10 to callbacks. Reports rather than raises when unavailable."""
+
+    def __init__(self, backend: HotkeyBackend | None,
+                 on_toggle_preview, on_toggle_pause, on_quit,
+                 on_toggle_look=None,
+                 keys=(HOTKEY_TOGGLE_LOOK, HOTKEY_TOGGLE_PREVIEW,
+                       HOTKEY_TOGGLE_PAUSE, HOTKEY_QUIT)):
+        self.backend = backend
+        self.on_toggle_preview = on_toggle_preview
+        self.on_toggle_pause = on_toggle_pause
+        self.on_quit = on_quit
+        self.on_toggle_look = on_toggle_look or (lambda: None)
+        self.keys = keys
+        self.handles = []
+        self.error = None
+        self.available = False
+
+    def start(self) -> bool:
+        if self.backend is None:
+            self.error = "no hotkey backend"
+            return False
+        callbacks = (self.on_toggle_look, self.on_toggle_preview,
+                     self.on_toggle_pause, self.on_quit)
+        try:
+            for key, callback in zip(self.keys, callbacks):
+                self.handles.append(self.backend.add(key, callback))
+        except Exception as exc:
+            self.error = str(exc)
+            self.stop()
+            return False
+        self.available = True
+        return True
+
+    def stop(self):
+        for handle in self.handles:
+            try:
+                self.backend.remove(handle)
+            except Exception:
+                pass
+        self.handles = []
+        self.available = False
+
+
+# ---------------------------------------------------------------------------
+# Two hands: right hand swings, left hand turns the camera
+# ---------------------------------------------------------------------------
+
+PALM_INDICES = (WRIST, INDEX_MCP, MIDDLE_MCP, RING_MCP, PINKY_MCP)
+
+
+class Hand:
+    """One detected hand and what it is being used for."""
+
+    __slots__ = ("points", "label", "verdict", "palm")
+
+    def __init__(self, points, label, verdict, palm):
+        self.points = points
+        self.label = label
+        self.verdict = verdict
+        self.palm = palm
+
+
+class Role:
+    SWING = "swing"
+    LOOK = "look"
+    IDLE = "idle"
+
+
+def palm_centre(pts: np.ndarray, frame_w: int, frame_h: int) -> tuple[float, float]:
+    """Centre of the palm in normalised 0..1 frame coordinates."""
+    cx = float(np.mean([pts[i][0] for i in PALM_INDICES])) / float(frame_w)
+    cy = float(np.mean([pts[i][1] for i in PALM_INDICES])) / float(frame_h)
+    return cx, cy
+
+
+def resolved_label(label: str, swap: bool = SWAP_HANDEDNESS):
+    """The model's left/right labels assume a mirrored image; ours is not mirrored."""
+    if not label:
+        return None
+    low = label.strip().lower()
+    if low not in ("left", "right"):
+        return None
+    if not swap:
+        return low
+    return "left" if low == "right" else "right"
+
+
+def assign_roles(hands, swap: bool = SWAP_HANDEDNESS):
+    """Return (swing_hand, look_hand).
+
+    The hand showing the web-shooter pose is always the swing hand - that
+    settles the roles without trusting the left/right label. Otherwise the
+    label decides. A hand doing the pose never drives the camera.
+    """
+    swing = None
+    for hand in hands:
+        if hand.verdict.is_web_shooter:
+            swing = hand
+            break
+    if swing is None:
+        for hand in hands:
+            if resolved_label(hand.label, swap) == "right":
+                swing = hand
+                break
+
+    candidates = [h for h in hands if h is not swing and not h.verdict.is_web_shooter]
+    look = None
+    for hand in candidates:
+        if resolved_label(hand.label, swap) == "left":
+            look = hand
+            break
+    if look is None and candidates and len(hands) <= 2:
+        # at most two hands: whatever is not the swing hand is his other hand
+        look = candidates[0]
+    return swing, look
+
+
+class CameraLook:
+    """Relative mouse look from a hand position: dead zone, joystick curve, smoothing.
+
+    `update()` returns the pixel delta to inject this frame, or None. The neutral
+    point is wherever the hand was when look was switched on, so the hand does
+    not have to be held in the middle of the frame.
+    """
+
+    def __init__(self, dead_zone=LOOK_DEAD_ZONE, max_speed=LOOK_MAX_SPEED,
+                 curve=LOOK_CURVE, smoothing=LOOK_SMOOTHING, max_step=LOOK_MAX_STEP,
+                 invert_x=LOOK_INVERT_X, invert_y=LOOK_INVERT_Y,
+                 recenter_after=LOOK_RECENTER_AFTER_S,
+                 yield_s=LOOK_YIELD_MS / 1000.0):
+        self.dead_zone = float(dead_zone)
+        self.max_speed = float(max_speed)
+        self.curve = float(curve)
+        self.smoothing = min(max(float(smoothing), 0.0), 1.0)
+        self.max_step = float(max_step)
+        self.invert_x = bool(invert_x)
+        self.invert_y = bool(invert_y)
+        self.recenter_after = float(recenter_after)
+        self.yield_s = float(yield_s)
+        self.enabled = False
+        self.neutral = None
+        self.ema = np.zeros(2)
+        self.last_update = None
+        self.lost_at = None
+        self.suspended_until = 0.0
+        self.moves_sent = 0
+
+    def enable(self, now: float, palm=None):
+        self.enabled = True
+        self.neutral = None if palm is None else np.array(palm, dtype=float)
+        self.ema[:] = 0.0
+        self.last_update = now
+        self.lost_at = None
+        self.suspended_until = 0.0
+
+    def disable(self):
+        self.enabled = False
+        self.neutral = None
+        self.ema[:] = 0.0
+        self.lost_at = None
+
+    def suspend(self, now: float):
+        """The real mouse is being used - stand down for a moment."""
+        self.suspended_until = now + self.yield_s
+        self.ema[:] = 0.0
+
+    @property
+    def suspended(self) -> bool:
+        return time.monotonic() < self.suspended_until
+
+    def update(self, palm, now: float):
+        """Feed the look hand's palm position. Returns (dx, dy) or None."""
+        if not self.enabled:
+            return None
+
+        if palm is None:
+            if self.lost_at is None:
+                self.lost_at = now
+            self.ema *= 0.5
+            return None
+
+        p = np.asarray(palm, dtype=float)
+        if self.lost_at is not None:
+            gone_for = now - self.lost_at
+            self.lost_at = None
+            if gone_for >= self.recenter_after:
+                # hand came back somewhere else - start from there, no jump
+                self.neutral = p.copy()
+                self.ema[:] = 0.0
+                self.last_update = now
+                return None
+
+        if self.neutral is None:
+            self.neutral = p.copy()
+            self.last_update = now
+            return None
+
+        if now < self.suspended_until:
+            # re-baseline continuously so there is no jump when look resumes
+            self.neutral = p.copy()
+            self.ema[:] = 0.0
+            self.last_update = now
+            return None
+
+        dt = 0.0 if self.last_update is None else min(max(now - self.last_update, 0.0), 0.1)
+        self.last_update = now
+
+        offset = p - self.neutral
+        distance = float(np.hypot(offset[0], offset[1]))
+        if distance <= self.dead_zone:
+            target = np.zeros(2)
+        else:
+            unit = offset / distance
+            span = max(1e-6, 0.5 - self.dead_zone)
+            push = min(1.0, (distance - self.dead_zone) / span)
+            speed = (push ** self.curve) * self.max_speed
+            target = unit * speed * dt
+
+        self.ema = self.ema * (1.0 - self.smoothing) + target * self.smoothing
+        step = self.ema.copy()
+        if self.invert_x:
+            step[0] = -step[0]
+        if self.invert_y:
+            step[1] = -step[1]
+        size = float(np.hypot(step[0], step[1]))
+        if size > self.max_step and size > 0.0:
+            step *= self.max_step / size
+        dx, dy = int(round(step[0])), int(round(step[1]))
+        if dx == 0 and dy == 0:
+            return None
+        self.moves_sent += 1
+        return dx, dy
+
+
+class RealMouseWatcher:
+    """Low-level mouse hook that reports movement the tool did not inject.
+
+    SendInput marks its own events LLMHF_INJECTED, so anything without that flag
+    came from his hand on the real mouse. Events are always passed through -
+    the hook never swallows input.
+    """
+
+    WH_MOUSE_LL = 14
+    WM_MOUSEMOVE = 0x0200
+    WM_NCMOUSEMOVE = 0x00A0
+    WM_QUIT = 0x0012
+    LLMHF_INJECTED = 0x00000001
+
+    def __init__(self, on_real_move):
+        self._on_real_move = on_real_move
+        self.available = False
+        self.error = None
+        self._thread = None
+        self._thread_id = None
+        self._user32 = None
+        self._kernel32 = None
+        self._hook = None
+        self._proc = None
+        self._stop = threading.Event()
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            self.error = "not windows"
+            return False
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self._user32, self._kernel32 = user32, kernel32
+
+            class MSLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
+                            ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+            hook_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
+                                           wintypes.WPARAM, wintypes.LPARAM)
+            struct_type = MSLLHOOKSTRUCT
+            injected = self.LLMHF_INJECTED
+            moves = (self.WM_MOUSEMOVE, self.WM_NCMOUSEMOVE)
+            on_move = self._on_real_move
+
+            def hook_proc(code, wparam, lparam):
+                try:
+                    if code >= 0 and wparam in moves:
+                        info = ctypes.cast(lparam, ctypes.POINTER(struct_type)).contents
+                        if not (info.flags & injected):
+                            on_move()
+                except Exception:
+                    pass
+                return user32.CallNextHookEx(None, code, wparam, lparam)
+
+            self._proc = hook_type(hook_proc)
+            self._thread = threading.Thread(target=self._run, name="mouse-watch",
+                                            daemon=True)
+            self._thread.start()
+            for _ in range(200):
+                if self.available or self.error:
+                    break
+                time.sleep(0.01)
+            return self.available
+        except Exception as exc:
+            self.error = str(exc)
+            return False
+
+    def _run(self):
+        user32, kernel32 = self._user32, self._kernel32
+        try:
+            self._thread_id = kernel32.GetCurrentThreadId()
+            self._hook = user32.SetWindowsHookExW(self.WH_MOUSE_LL, self._proc, None, 0)
+            if not self._hook:
+                self.error = f"SetWindowsHookEx failed ({ctypes.get_last_error()})"
+                return
+            self.available = True
+            msg = ctypes.create_string_buffer(64)
+            while not self._stop.is_set():
+                got = user32.GetMessageW(msg, None, 0, 0)
+                if got in (0, -1):
+                    break
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
+            self.available = False
+        except Exception as exc:
+            self.error = str(exc)
+
+    def stop(self):
+        self._stop.set()
+        if self._user32 is not None and self._thread_id:
+            try:
+                self._user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
+class LandmarkerHolder:
+    """Owns the hand model; rebuilds it when the number of hands changes.
+
+    One hand costs about half what two hands cost, so the second hand is only
+    loaded when camera look is switched on.
+    """
+
+    def __init__(self, model_path: str, num_hands: int):
+        self.model_path = model_path
+        self._lock = threading.Lock()
+        self._num_hands = int(num_hands)
+        self._pending = None
+        self._landmarker = None
+
+    @property
+    def num_hands(self) -> int:
+        return self._num_hands
+
+    def create(self):
+        self._landmarker = create_landmarker(self.model_path, self._num_hands)
+        return self._landmarker
+
+    def request(self, num_hands: int):
+        """Ask for a different hand count; the inference thread does the swap."""
+        with self._lock:
+            if int(num_hands) != self._num_hands:
+                self._pending = int(num_hands)
+
+    def ensure(self):
+        """Inference thread only: apply a pending change before the next frame."""
+        with self._lock:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
+            return self._landmarker
+        old = self._landmarker
+        self._landmarker = create_landmarker(self.model_path, pending)
+        self._num_hands = pending
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return self._landmarker
+
+    def close(self):
+        if self._landmarker is not None:
+            try:
+                self._landmarker.close()
+            except Exception:
+                pass
+            self._landmarker = None
+
+
+# ---------------------------------------------------------------------------
+# Camera + inference threads
+# ---------------------------------------------------------------------------
+
+class LatestFrame:
+    """Single slot between capture and inference: newest frame only, no queue."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._frame = None
+        self._seq = 0
+        self._t = 0.0
+        self._closed = False
+
+    def put(self, frame, t: float):
+        with self._cond:
+            self._frame = frame
+            self._seq += 1
+            self._t = t
+            self._cond.notify_all()
+
+    def peek(self):
+        with self._cond:
+            return self._frame, self._seq, self._t
+
+    def wait_newer_than(self, seq: int, timeout: float = 0.5):
+        """Block until a frame newer than `seq` exists. No polling."""
+        with self._cond:
+            if self._seq == seq and not self._closed:
+                self._cond.wait(timeout)
+            return self._frame, self._seq, self._t
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class Camera:
+    """Capture thread, capped at CAPTURE_FPS with a real sleep."""
+
+    def __init__(self, index=CAMERA_INDEX, backend=CAMERA_BACKEND,
+                 width=FRAME_WIDTH, height=FRAME_HEIGHT, fps=CAPTURE_FPS):
+        import cv2
+        self.cv2 = cv2
+        api = cv2.CAP_DSHOW if (backend == "dshow" and hasattr(cv2, "CAP_DSHOW")) else 0
+        self.cap = cv2.VideoCapture(index, api) if api else cv2.VideoCapture(index)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"could not open camera {index}")
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        try:
+            self.cap.set(cv2.CAP_PROP_FPS, fps)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+        self.latest = LatestFrame()
+        self.error = None
+        self.fps = 0.0
+        self.frame_interval = 1.0 / max(1, fps)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="camera", daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def _run(self):
+        fails = 0
+        count = 0
+        window_start = time.monotonic()
+        next_frame_at = time.monotonic()
+        while not self._stop.is_set():
+            ok, frame = self.cap.read()
+            if not ok or frame is None:
+                fails += 1
+                if fails > 120:
+                    self.error = "camera stopped returning frames"
+                    self.latest.close()
+                    return
+                time.sleep(0.005)
+                continue
+            fails = 0
+            self.latest.put(frame, time.monotonic())
+            count += 1
+            now = time.monotonic()
+            if now - window_start >= 1.0:
+                self.fps = count / (now - window_start)
+                count = 0
+                window_start = now
+            # real sleep to hold the cap - no busy spin
+            next_frame_at += self.frame_interval
+            slack = next_frame_at - time.monotonic()
+            if slack > 0:
+                time.sleep(slack)
+            else:
+                next_frame_at = time.monotonic()
+
+    def stop(self):
+        self._stop.set()
+        self.latest.close()
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+
+def ensure_model(path: str = MODEL_FILENAME) -> str:
+    """Return the model path, downloading it once if the bundled copy is missing."""
+    if os.path.exists(path):
+        return path
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    print(f"[webswing] downloading hand model to {path} ...")
+    tmp = path + ".part"
+    urllib.request.urlretrieve(MODEL_URL, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def create_landmarker(model_path: str = MODEL_FILENAME, num_hands: int = MAX_NUM_HANDS):
+    """MediaPipe's lightweight hand model (float16 task bundle), CPU."""
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+
+    base = mp_python.BaseOptions(model_asset_path=model_path)
+    options = vision.HandLandmarkerOptions(
+        base_options=base,
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=max(1, int(num_hands)),
+        min_hand_detection_confidence=MIN_HAND_DETECTION_CONFIDENCE,
+        min_hand_presence_confidence=MIN_HAND_PRESENCE_CONFIDENCE,
+        min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
+    )
+    return vision.HandLandmarker.create_from_options(options)
+
+
+class Flags:
+    """Cross-thread switches set by the hotkeys."""
+
+    def __init__(self, preview_visible=SHOW_PREVIEW_ON_START,
+                 look_enabled=CAMERA_LOOK_ON_START):
+        self._lock = threading.Lock()
+        self._preview_visible = preview_visible
+        self._look = look_enabled
+        self._paused = False
+        self._quit = False
+
+    @property
+    def preview_visible(self):
+        with self._lock:
+            return self._preview_visible
+
+    def toggle_preview(self) -> bool:
+        with self._lock:
+            self._preview_visible = not self._preview_visible
+            return self._preview_visible
+
+    def set_preview(self, visible: bool):
+        with self._lock:
+            self._preview_visible = bool(visible)
+
+    @property
+    def look_enabled(self):
+        with self._lock:
+            return self._look
+
+    def toggle_look(self) -> bool:
+        with self._lock:
+            self._look = not self._look
+            return self._look
+
+    def set_look(self, on: bool):
+        with self._lock:
+            self._look = bool(on)
+
+    @property
+    def paused(self):
+        with self._lock:
+            return self._paused
+
+    def toggle_pause(self) -> bool:
+        with self._lock:
+            self._paused = not self._paused
+            return self._paused
+
+    def request_quit(self):
+        with self._lock:
+            self._quit = True
+
+    @property
+    def quit_requested(self):
+        with self._lock:
+            return self._quit
+
+
+def infer_size_for(frame_w: int, frame_h: int,
+                   box=(INFER_WIDTH, INFER_HEIGHT)) -> tuple[int, int]:
+    """Downscale target that fits the box and keeps the frame's aspect ratio.
+
+    Squashing a 16:9 camera into a 4:3 box would stretch the hand and move the
+    finger geometry, so the small frame always keeps the shape of the big one.
+    """
+    if frame_w <= 0 or frame_h <= 0:
+        return box
+    scale = min(box[0] / float(frame_w), box[1] / float(frame_h))
+    scale = min(scale, 1.0)
+    return max(1, int(round(frame_w * scale))), max(1, int(round(frame_h * scale)))
+
+
+class SharedState:
+    """What the preview draws; written by the inference thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hands = []
+        self.frame_size = (FRAME_WIDTH, FRAME_HEIGHT)
+        self.verdict = HandVerdict()
+        self.machine_state = GestureStateMachine.ARMED
+        self.cooldown_left = 0.0
+        self.last_fire_at = -1e9
+        self.focused = True
+        self.infer_ms = 0.0
+        self.infer_fps = 0.0
+        self.look_on = CAMERA_LOOK_ON_START
+        self.look_suspended = False
+        self.look_hand = False
+        self.error = None
+
+
+def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureStateMachine,
+                   sequencer: KeySequencer, look: CameraLook, mouse_backend,
+                   shared: SharedState, flags: Flags, stop: threading.Event,
+                   require_focus=True, keywords=GAME_WINDOW_KEYWORDS, debug=False,
+                   infer_size=(INFER_WIDTH, INFER_HEIGHT),
+                   swap_handedness=SWAP_HANDEDNESS):
+    """One inference per captured frame, on the downscaled frame. Never a queue.
+
+    Right hand swings, left hand turns the camera. Both come from the same
+    single model call per frame.
+    """
+    import cv2
+    import mediapipe as mp
+
+    last_seq = -1
+    last_ts_ms = 0
+    count = 0
+    window_start = time.monotonic()
+    infer_fps = 0.0
+    was_paused = False
+    look_was_on = False
+    mouse_failed = False
+
+    while not stop.is_set():
+        landmarker = holder.ensure()
+        frame, seq, t_capture = camera.latest.wait_newer_than(last_seq, timeout=0.2)
+        if frame is None or seq == last_seq:
+            continue
+        last_seq = seq
+        now = time.monotonic()
+
+        if flags.paused:
+            if not was_paused:
+                machine.reset()
+                look.disable()
+                look_was_on = False
+                was_paused = True
+            with shared.lock:
+                shared.machine_state = machine.state
+                shared.cooldown_left = 0.0
+                shared.hands = []
+            continue
+        was_paused = False
+
+        look_on = flags.look_enabled
+        if look_on and not look_was_on:
+            look.enable(now)
+            look_was_on = True
+        elif not look_on and look_was_on:
+            look.disable()
+            look_was_on = False
+
+        frame_h, frame_w = frame.shape[:2]
+        infer_w, infer_h = infer_size_for(frame_w, frame_h, infer_size)
+        small = cv2.resize(frame, (infer_w, infer_h), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+
+        ts_ms = int(now * 1000)
+        if ts_ms <= last_ts_ms:
+            ts_ms = last_ts_ms + 1
+        last_ts_ms = ts_ms
+
+        t0 = time.monotonic()
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                            data=np.ascontiguousarray(rgb))
+        try:
+            result = landmarker.detect_for_video(mp_image, ts_ms)
+        except Exception as exc:
+            shared.error = f"inference failed: {exc}"
+            stop.set()
+            return
+        infer_ms = (time.monotonic() - t0) * 1000.0
+
+        hands = []
+        for index, landmarks in enumerate(result.hand_landmarks):
+            label = ""
+            try:
+                label = result.handedness[index][0].category_name or ""
+            except (IndexError, AttributeError, TypeError):
+                label = ""
+            pts = landmarks_to_points(landmarks, infer_w, infer_h)
+            verdict = classify(pts, frame_width=infer_w)
+            hands.append(Hand(pts, label, verdict, palm_centre(pts, infer_w, infer_h)))
+
+        swing, look_hand = assign_roles(hands, swap_handedness)
+        verdict = swing.verdict if swing is not None else HandVerdict()
+
+        focused = game_is_focused(keywords) if require_focus else True
+        fired = False
+        if focused:
+            fired = machine.update(verdict.is_web_shooter, now)
+        else:
+            machine.reset()
+
+        if fired:
+            sequencer.fire()
+            if debug:
+                print(f"[webswing] FIRE  capture->fire {((now - t_capture) * 1000):.0f} ms  "
+                      f"infer {infer_ms:.1f} ms  {verdict.detail}")
+
+        delta = None
+        if look_on and focused and look_hand is not None:
+            delta = look.update(look_hand.palm, now)
+        else:
+            delta = look.update(None, now)
+        if delta is not None and not mouse_failed:
+            try:
+                mouse_backend.move(delta[0], delta[1])
+            except Exception as exc:
+                mouse_failed = True
+                flags.set_look(False)
+                print(f"[webswing] mouse move failed ({exc}) - camera look switched off",
+                      file=sys.stderr)
+
+        draw_hands = []
+        for hand in hands:
+            if hand is swing:
+                role = Role.SWING
+            elif hand is look_hand:
+                role = Role.LOOK
+            else:
+                role = Role.IDLE
+            draw_hands.append((hand.points, hand.label, role, hand.verdict.is_web_shooter))
+
+        count += 1
+        now2 = time.monotonic()
+        if now2 - window_start >= 1.0:
+            infer_fps = count / (now2 - window_start)
+            count = 0
+            window_start = now2
+
+        with shared.lock:
+            shared.hands = draw_hands
+            shared.frame_size = (infer_w, infer_h)
+            shared.verdict = verdict
+            shared.machine_state = machine.state
+            shared.cooldown_left = machine.cooldown_left(now2)
+            shared.last_fire_at = machine.last_fire_at
+            shared.focused = focused
+            shared.infer_ms = infer_ms
+            shared.infer_fps = infer_fps
+            shared.look_on = look_on
+            shared.look_suspended = look.suspended
+            shared.look_hand = look_hand is not None
+
+
+
+
+# ---------------------------------------------------------------------------
+# Preview window (only ever touched while it is visible)
+# ---------------------------------------------------------------------------
+
+HAND_EDGES = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+)
+
+
+def make_window_topmost(title: str):
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = user32.FindWindowW(None, title)
+        if hwnd:
+            HWND_TOPMOST = -1
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+    except Exception:
+        pass
+
+
+def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, paused):
+    """The single line of state text shown at the top of the preview."""
+    if paused:
+        return "PAUSED - F9 TO RESUME", (0, 165, 255)
+    if not focused:
+        return "PAUSED - GAME NOT IN FRONT", (0, 165, 255)
+    if (time.monotonic() - last_fire_at) * 1000.0 < FIRE_FLASH_MS:
+        return "FIRE", (0, 0, 255)
+    if machine_state == GestureStateMachine.COOLDOWN:
+        return f"COOLDOWN {cooldown_left:.1f}s", (255, 160, 0)
+    if verdict.is_web_shooter:
+        return "WEB SHOOTER - SWINGING", (0, 255, 0)
+    if verdict.hand_present:
+        return "HAND OK - SHOW WEB SHOOTER", (0, 220, 255)
+    return "READY - NO HAND", (200, 200, 200)
+
+
+def look_label(look_on, suspended, hand_present):
+    """One short line describing the camera look state."""
+    if not look_on:
+        return "LOOK OFF (F7)", (150, 150, 150)
+    if suspended:
+        return "LOOK - YOUR MOUSE HAS IT", (0, 165, 255)
+    if not hand_present:
+        return "LOOK ON - NO LEFT HAND", (150, 150, 150)
+    return "LOOK ON", (0, 255, 0)
+
+
+def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: bool):
+    with shared.lock:
+        hands = list(shared.hands)
+        infer_size = shared.frame_size
+        verdict = shared.verdict
+        machine_state = shared.machine_state
+        cooldown_left = shared.cooldown_left
+        last_fire_at = shared.last_fire_at
+        focused = shared.focused
+        infer_ms = shared.infer_ms
+        infer_fps = shared.infer_fps
+        look_on = shared.look_on
+        look_suspended = shared.look_suspended
+        look_hand = shared.look_hand
+        error = shared.error
+
+    if MIRROR_PREVIEW:
+        frame = cv2.flip(frame, 1)
+    h, w = frame.shape[:2]
+    sx, sy = w / float(infer_size[0]), h / float(infer_size[1])
+
+    if DRAW_LANDMARKS:
+        for points, label, role, is_web in hands:
+            if role == Role.SWING:
+                colour = (0, 255, 0) if is_web else (0, 200, 255)
+            elif role == Role.LOOK:
+                colour = (255, 160, 0) if look_on else (120, 120, 120)
+            else:
+                colour = (120, 120, 120)
+            scaled = []
+            for x, y in points:
+                px, py = x * sx, y * sy
+                if MIRROR_PREVIEW:
+                    px = w - px
+                scaled.append((int(px), int(py)))
+            for a, b in HAND_EDGES:
+                cv2.line(frame, scaled[a], scaled[b], colour, 2)
+            for p in scaled:
+                cv2.circle(frame, p, 3, (255, 255, 255), -1)
+            name = f"{label or '?'} {role}"
+            cv2.putText(frame, name, (scaled[WRIST][0] - 20, scaled[WRIST][1] + 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1)
+
+    label, colour = state_label(verdict, machine_state, cooldown_left, last_fire_at,
+                                focused, paused)
+    cv2.rectangle(frame, (0, 0), (w, 46), (0, 0, 0), -1)
+    cv2.putText(frame, label, (10, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.75, colour, 2)
+
+    look_text, look_colour = look_label(look_on, look_suspended, look_hand)
+    cv2.putText(frame, look_text, (10, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.5, look_colour, 1)
+
+    if verdict.fingers:
+        txt = "  ".join(f"{n[0].upper()}:{verdict.fingers[n][0][:3]}"
+                        for n in FINGER_ORDER)
+        cv2.putText(frame, txt, (10, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (220, 220, 220), 1)
+
+    stats = f"cam {camera_fps:.0f}fps  ai {infer_fps:.0f}fps  {infer_ms:.1f}ms"
+    cv2.putText(frame, stats, (10, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160, 160, 160), 1)
+    if error:
+        cv2.putText(frame, error[:60], (10, h - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (0, 0, 255), 1)
+    return frame
+
+
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def list_cameras(max_index: int = 6) -> list[int]:
+    import cv2
+    found = []
+    for i in range(max_index):
+        cap = cv2.VideoCapture(i)
+        try:
+            if cap.isOpened():
+                ok, _ = cap.read()
+                if ok:
+                    found.append(i)
+        finally:
+            cap.release()
+    return found
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Web-shooter gesture -> Space + Shift")
+    p.add_argument("--camera", type=int, default=CAMERA_INDEX, help="camera index")
+    p.add_argument("--no-focus-check", action="store_true",
+                   help="fire even when the game window is not in front")
+    p.add_argument("--no-preview", action="store_true", help="start with the preview hidden")
+    p.add_argument("--preview", action="store_true", help="force the preview on at start")
+    p.add_argument("--window-keyword", default=None,
+                   help="override the window title keyword")
+    p.add_argument("--list-cameras", action="store_true", help="list working camera indexes")
+    p.add_argument("--debug", action="store_true", help="print timing for every swing")
+    return p.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+
+    if args.list_cameras:
+        found = list_cameras()
+        print("working camera indexes:", found if found else "none found")
+        return 0 if found else 1
+
+    if sys.platform != "win32":
+        print("[webswing] this tool sends keys on Windows only.", file=sys.stderr)
+        return 2
+
+    import cv2
+
+    keywords = (args.window_keyword,) if args.window_keyword else GAME_WINDOW_KEYWORDS
+    require_focus = REQUIRE_GAME_FOCUS and not args.no_focus_check
+    flags = Flags(preview_visible=SHOW_PREVIEW_ON_START and not args.no_preview)
+    if args.preview:
+        flags.set_preview(True)
+    stop = threading.Event()
+
+    look_start = CAMERA_LOOK_ON_START
+    try:
+        model_path = ensure_model()
+        holder = LandmarkerHolder(model_path, 2 if look_start else 1)
+        holder.create()
+        backend = WindowsInputBackend()
+    except Exception as exc:
+        print(f"[webswing] could not start: {exc}", file=sys.stderr)
+        return 1
+
+    sequencer = KeySequencer(backend)
+    sequencer.start()
+    machine = GestureStateMachine()
+    look = CameraLook()
+    shared = SharedState()
+    shared.look_on = look_start
+
+    try:
+        camera = Camera(index=args.camera)
+    except Exception as exc:
+        print(f"[webswing] {exc}", file=sys.stderr)
+        return 1
+    camera.start()
+
+    # the real-mouse watcher: hand look stands down whenever he grabs the mouse
+    def on_real_mouse_move():
+        look.suspend(time.monotonic())
+
+    watcher = RealMouseWatcher(on_real_mouse_move)
+    if not watcher.start():
+        print(f"[webswing] could not watch the real mouse ({watcher.error}). Hand "
+              "look will not stand down while you use the mouse - use F7 to turn "
+              "it off when you want the mouse.", file=sys.stderr)
+
+    infer = threading.Thread(
+        target=inference_loop,
+        args=(camera, holder, machine, sequencer, look, backend, shared, flags, stop),
+        kwargs={"require_focus": require_focus, "keywords": keywords,
+                "debug": args.debug},
+        name="inference", daemon=True)
+    infer.start()
+
+    window = "Web Swing"
+    visible_now = False
+
+    def show_window():
+        nonlocal visible_now
+        if visible_now:
+            return
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window, int(FRAME_WIDTH * PREVIEW_SCALE),
+                         int(FRAME_HEIGHT * PREVIEW_SCALE))
+        make_window_topmost(window)
+        visible_now = True
+
+    def hide_window():
+        nonlocal visible_now
+        if not visible_now:
+            return
+        cv2.destroyWindow(window)
+        visible_now = False
+
+    # hotkeys
+    try:
+        def toggle_look():
+            on = flags.toggle_look()
+            holder.request(2 if on else 1)
+            print(f"[webswing] hand camera look {'ON' if on else 'OFF'}")
+
+        hotkeys = HotkeyListener(KeyboardLibraryBackend(),
+                                 on_toggle_preview=flags.toggle_preview,
+                                 on_toggle_pause=flags.toggle_pause,
+                                 on_quit=flags.request_quit,
+                                 on_toggle_look=toggle_look)
+    except Exception as exc:
+        print(f"[webswing] hotkeys unavailable ({exc}). F7/F8/F9/F10 will not work.",
+              file=sys.stderr)
+        hotkeys = HotkeyListener(None, lambda: None, lambda: None, lambda: None,
+                                 lambda: None)
+    if not hotkeys.start():
+        print(f"[webswing] hotkeys unavailable ({hotkeys.error}). "
+              "Install the 'keyboard' package to get F8/F9/F10.", file=sys.stderr)
+        if flags.preview_visible:
+            # without F8 he could not hide a window that stutters his game
+            flags.set_preview(False)
+            print("[webswing] starting with the preview hidden because F8 is not "
+                  "available. Use --preview to show it anyway.", file=sys.stderr)
+
+    print("[webswing] running.  F7 hand camera look   F8 preview on/off   "
+          "F9 pause/resume   F10 quit")
+    print(f"[webswing] keys: jump={KEY_JUMP!r} swing={KEY_SWING!r}  "
+          f"gap={JUMP_TO_SWING_DELAY_MS} ms  hold={SWING_HOLD_MS} ms")
+    print(f"[webswing] hand camera look: {'on' if look_start else 'off'} "
+          f"(F7 toggles it)")
+    if not require_focus:
+        print("[webswing] focus guard OFF - the gesture will fire in any window.")
+
+    ui_interval = 1.0 / max(1, UI_REFRESH_HZ)
+    next_ui = time.monotonic()
+    next_debug = time.monotonic() + 2.0
+
+    try:
+        while not stop.is_set() and not flags.quit_requested:
+            if flags.preview_visible:
+                if not visible_now:
+                    show_window()
+                now = time.monotonic()
+                if now >= next_ui:
+                    next_ui = now + ui_interval
+                    frame, _seq, _t = camera.latest.peek()
+                    try:
+                        if frame is not None:
+                            cv2.imshow(window, draw_overlay(cv2, frame.copy(), shared,
+                                                            camera.fps, flags.paused))
+                        cv2.waitKey(1)
+                    except cv2.error:
+                        # window closed from the title bar - carry on headless
+                        hide_window()
+                        flags.set_preview(False)
+                else:
+                    time.sleep(0.002)
+            else:
+                # hidden: no window calls, no drawing, just wait
+                if visible_now:
+                    hide_window()
+                time.sleep(0.02)
+            if args.debug and time.monotonic() >= next_debug:
+                next_debug = time.monotonic() + 2.0
+                print(f"[webswing] window in front: {foreground_window_title()!r}  "
+                      f"focused={game_is_focused(keywords)}")
+            if shared.error:
+                print(f"[webswing] {shared.error}", file=sys.stderr)
+                break
+            if camera.error:
+                print(f"[webswing] {camera.error}", file=sys.stderr)
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        hotkeys.stop()
+        watcher.stop()
+        sequencer.stop()
+        camera.stop()
+        holder.close()
+        try:
+            if visible_now:
+                cv2.destroyWindow(window)
+            cv2.destroyAllWindows()
+        except Exception:
+            pass
+        print(f"[webswing] stopped after {machine.fire_count} swing(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
