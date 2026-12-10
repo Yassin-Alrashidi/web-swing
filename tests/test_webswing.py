@@ -7,9 +7,11 @@ directly. The landmark fixtures are real hand poses captured from photographs.
 
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -727,6 +729,165 @@ class TestFocusGuard(unittest.TestCase):
     def test_custom_keyword(self):
         self.assertTrue(ws.title_matches("Spider-Man Remastered", ("spider-man",)))
         self.assertFalse(ws.title_matches("Spider-Man Remastered", ("notepad",)))
+
+
+# ---------------------------------------------------------------------------
+# the model file must be found wherever the tool is started from
+# ---------------------------------------------------------------------------
+
+class TestModelPath(unittest.TestCase):
+    def test_path_is_absolute_and_next_to_the_script(self):
+        self.assertTrue(os.path.isabs(ws.MODEL_FILENAME))
+        self.assertEqual(ws.BASE_DIR, os.path.dirname(os.path.abspath(ws.__file__)))
+        self.assertEqual(os.path.dirname(ws.MODEL_FILENAME),
+                         os.path.join(ws.BASE_DIR, "models"))
+
+    def test_bundled_model_is_found_without_downloading(self):
+        with mock.patch("urllib.request.urlretrieve") as download:
+            path = ws.ensure_model()
+            download.assert_not_called()
+        self.assertTrue(os.path.exists(path))
+
+    def test_missing_model_is_downloaded_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "models", "hand_landmarker.task")
+
+            def fake_download(url, dest):
+                with open(dest, "wb") as fh:
+                    fh.write(b"model")
+
+            with mock.patch("urllib.request.urlretrieve",
+                            side_effect=fake_download) as download:
+                path = ws.ensure_model(target)
+                self.assertEqual(download.call_count, 1)
+                self.assertEqual(download.call_args[0][0], ws.MODEL_URL)
+                self.assertTrue(os.path.exists(path))
+                ws.ensure_model(target)
+                self.assertEqual(download.call_count, 1)
+
+
+# ---------------------------------------------------------------------------
+# stopping never leaves a key held
+# ---------------------------------------------------------------------------
+
+class TrackingKeyBackend(ws.KeyBackend):
+    def __init__(self):
+        self.events = []
+        self.held = set()
+
+    def press(self, key):
+        self.events.append((key, "down"))
+        self.held.add(key)
+
+    def release(self, key):
+        self.events.append((key, "up"))
+        self.held.discard(key)
+
+    def release_all(self):
+        for key in list(self.held):
+            self.release(key)
+
+
+class TestStoppingWithKeysDown(unittest.TestCase):
+    def test_swing_key_is_released_when_stopped_mid_sequence(self):
+        backend = TrackingKeyBackend()
+        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=200, hold_ms=400)
+        seq.start()
+        seq.fire()
+        time.sleep(0.35)                      # shift is down by now (down at 220 ms)
+        self.assertIn(ws.KEY_SWING, backend.held)
+        seq.stop()
+        self.assertEqual(backend.held, set())
+        self.assertEqual(backend.events[-1], (ws.KEY_SWING, "up"))
+
+    def test_nothing_is_pressed_if_stopped_before_the_swing(self):
+        backend = TrackingKeyBackend()
+        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=400, hold_ms=200)
+        seq.start()
+        seq.fire()
+        time.sleep(0.10)                      # still inside the jump-to-swing gap
+        seq.stop()
+        self.assertEqual(backend.held, set())
+        self.assertNotIn(ws.KEY_SWING, [k for k, _ in backend.events])
+
+
+# ---------------------------------------------------------------------------
+# enabling the camera look must never jump
+# ---------------------------------------------------------------------------
+
+class TestLookEnabling(unittest.TestCase):
+    def test_hand_far_off_centre_at_enable_time_sends_nothing(self):
+        look = ws.CameraLook()
+        look.enable(0.0)
+        self.assertIsNone(look.update((0.95, 0.05), 0.033))
+        self.assertIsNone(look.update((0.95, 0.05), 0.066))
+        self.assertEqual(look.moves_sent, 0)
+
+    def test_neutral_can_be_given_at_enable_time(self):
+        look = ws.CameraLook()
+        look.enable(0.0, palm=(0.9, 0.1))
+        self.assertIsNone(look.update((0.9, 0.1), 0.033))
+        self.assertEqual(look.moves_sent, 0)
+
+    def test_movement_after_enabling_still_works(self):
+        look = ws.CameraLook(smoothing=1.0)
+        look.enable(0.0)
+        look.update((0.95, 0.05), 0.033)
+        out = None
+        for i in range(10):
+            out = look.update((0.55, 0.05), 0.066 + 0.033 * i) or out
+        self.assertIsNotNone(out)
+
+
+# ---------------------------------------------------------------------------
+# the mouse hook stays trivial
+# ---------------------------------------------------------------------------
+
+class TestRealMouseNote(unittest.TestCase):
+    def test_first_move_is_recorded(self):
+        self.assertEqual(ws.note_real_move(0.0, 5.0, 0.5), 5.0)
+
+    def test_moves_while_a_yield_is_pending_are_ignored(self):
+        self.assertEqual(ws.note_real_move(5.0, 5.2, 0.5), 5.0)
+        self.assertEqual(ws.note_real_move(5.0, 5.49, 0.5), 5.0)
+
+    def test_after_the_window_it_records_again(self):
+        self.assertEqual(ws.note_real_move(5.0, 5.6, 0.5), 5.6)
+
+
+# ---------------------------------------------------------------------------
+# camera backend fallback
+# ---------------------------------------------------------------------------
+
+class FakeCv2:
+    CAP_DSHOW = 700
+    CAP_MSMF = 1400
+
+
+class TestCameraBackends(unittest.TestCase):
+    def names(self, module, backend):
+        return [name for name, _ in ws.camera_backend_candidates(module, backend)]
+
+    def test_dshow_then_msmf_then_default(self):
+        self.assertEqual(self.names(FakeCv2, "dshow"), ["dshow", "msmf", "default"])
+
+    def test_any_means_default_only(self):
+        self.assertEqual(self.names(FakeCv2, "any"), ["default"])
+
+    def test_missing_constants_are_skipped(self):
+        class Bare:
+            pass
+        self.assertEqual(self.names(Bare, "dshow"), ["default"])
+
+
+class TestQuitEvent(unittest.TestCase):
+    def test_quit_wakes_a_waiter(self):
+        flags = ws.Flags()
+        threading.Timer(0.05, flags.request_quit).start()
+        start = time.monotonic()
+        flags.quit_event.wait(2.0)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertTrue(flags.quit_requested)
 
 
 # ---------------------------------------------------------------------------

@@ -87,6 +87,7 @@ MIN_PALM_FRACTION = 0.066   # ignore hands smaller than this fraction of the fra
 
 # --- focus guard ---
 REQUIRE_GAME_FOCUS = True   # only fire while the game window is in front
+FOCUS_CHECK_INTERVAL_MS = 150   # how often the foreground window is re-read
 GAME_WINDOW_KEYWORDS = ("spiderman", "spider-man", "marvel's spider")
 
 # --- preview window ---
@@ -104,7 +105,8 @@ HOTKEY_QUIT = "f10"
 HOTKEY_TOGGLE_LOOK = "f7"
 
 # --- model ---
-MODEL_FILENAME = os.path.join("models", "hand_landmarker.task")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_FILENAME = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
 
@@ -477,26 +479,51 @@ class KeySequencer:
         self._wake.set()
         return True
 
+    def _wait(self, seconds: float) -> bool:
+        """Sleep, but return True the moment we are asked to stop."""
+        if self._sleep is time.sleep:
+            return self._stop.wait(seconds)
+        self._sleep(seconds)
+        return False
+
     def run_sequence(self):
-        """The actual key sequence, timed by whatever sleep function was injected."""
+        """The actual key sequence, timed by whatever sleep function was injected.
+
+        Every key this method presses is released before it returns, including
+        when the tool is stopped in the middle of a swing.
+        """
         t0 = time.monotonic()
-        if self.send_jump:
-            self.backend.press(self.jump_key)
-            self._sleep(self.tap_s)
-            self.backend.release(self.jump_key)
-            self._sleep(self.delay_s)
-        self.backend.press(self.swing_key)
-        self._sleep(self.hold_s)
-        self.backend.release(self.swing_key)
-        self.last_duration = time.monotonic() - t0
+        try:
+            if self._stop.is_set():
+                return
+            if self.send_jump:
+                self.backend.press(self.jump_key)
+                if self._wait(self.tap_s):
+                    return
+                self.backend.release(self.jump_key)
+                if self._wait(self.delay_s):
+                    return
+            self.backend.press(self.swing_key)
+            if self._wait(self.hold_s):
+                return
+            self.backend.release(self.swing_key)
+        finally:
+            # belt and braces: nothing may stay down because we were interrupted
+            self.backend.release_all()
+            self.last_duration = time.monotonic() - t0
 
     def _run(self):
         while not self._stop.is_set():
-            if not self._wake.wait(timeout=0.1):
+            if not self._wake.wait(timeout=1.0):
                 continue
             self._wake.clear()
+            if self._stop.is_set():
+                break
             with self._lock:
+                requested = self._pending
                 self._pending = False
+            if not requested:
+                continue      # the wake was only there to unblock us at shutdown
             try:
                 self.run_sequence()
             except Exception as exc:  # a send error must never kill the thread
@@ -513,6 +540,8 @@ class KeySequencer:
             self.backend.release_all()
         except Exception:
             pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -820,12 +849,27 @@ class CameraLook:
         return dx, dy
 
 
+def note_real_move(last: float, now: float, window: float) -> float:
+    """Decide whether a real-mouse event should update the timestamp.
+
+    The hook sits in the system input path, so it must stay trivial: this
+    function is the whole decision, and it ignores every event while a
+    suspension is already pending.
+    """
+    if now - last < window:
+        return last
+    return now
+
+
 class RealMouseWatcher:
-    """Low-level mouse hook that reports movement the tool did not inject.
+    """Low-level mouse hook that records when the real mouse moved.
 
     SendInput marks its own events LLMHF_INJECTED, so anything without that flag
-    came from his hand on the real mouse. Events are always passed through -
-    the hook never swallows input.
+    came from his hand on the real mouse. The hook callback does exactly one
+    thing - write a monotonic timestamp onto a float - because a gaming mouse
+    fires hundreds of events a second on the system input thread. All the
+    bookkeeping happens on the inference thread, which reads the timestamp.
+    Events are always passed through: the hook never swallows input.
     """
 
     WH_MOUSE_LL = 14
@@ -834,8 +878,9 @@ class RealMouseWatcher:
     WM_QUIT = 0x0012
     LLMHF_INJECTED = 0x00000001
 
-    def __init__(self, on_real_move):
-        self._on_real_move = on_real_move
+    def __init__(self, window_s: float = LOOK_YIELD_MS / 1000.0):
+        self._window = float(window_s)
+        self.last_real_move = 0.0
         self.available = False
         self.error = None
         self._thread = None
@@ -867,14 +912,18 @@ class RealMouseWatcher:
             struct_type = MSLLHOOKSTRUCT
             injected = self.LLMHF_INJECTED
             moves = (self.WM_MOUSEMOVE, self.WM_NCMOUSEMOVE)
-            on_move = self._on_real_move
+            window = self._window
+            watcher = self
+            monotonic = time.monotonic
 
             def hook_proc(code, wparam, lparam):
+                # nothing heavy may run here: this is the system input path
                 try:
                     if code >= 0 and wparam in moves:
                         info = ctypes.cast(lparam, ctypes.POINTER(struct_type)).contents
                         if not (info.flags & injected):
-                            on_move()
+                            watcher.last_real_move = note_real_move(
+                                watcher.last_real_move, monotonic(), window)
                 except Exception:
                     pass
                 return user32.CallNextHookEx(None, code, wparam, lparam)
@@ -1015,6 +1064,38 @@ class LatestFrame:
             self._cond.notify_all()
 
 
+def camera_backend_candidates(cv2_module, backend: str = CAMERA_BACKEND):
+    """Backends to try, in order. DSHOW is lowest latency, MSMF is the fallback."""
+    dshow = getattr(cv2_module, "CAP_DSHOW", None)
+    msmf = getattr(cv2_module, "CAP_MSMF", None)
+    if backend == "dshow":
+        chain = [("dshow", dshow), ("msmf", msmf), ("default", None)]
+    else:
+        chain = [("default", None)]
+    return [(name, api) for name, api in chain if api is not None or name == "default"]
+
+
+def open_capture(cv2_module, index: int, backend: str = CAMERA_BACKEND):
+    """Open a camera, trying each backend in turn. Returns (capture, backend name)."""
+    last_error = None
+    for name, api in camera_backend_candidates(cv2_module, backend):
+        cap = None
+        try:
+            cap = cv2_module.VideoCapture(index, api) if api is not None \
+                else cv2_module.VideoCapture(index)
+            if cap.isOpened():
+                return cap, name
+        except Exception as exc:
+            last_error = exc
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+    raise RuntimeError(f"could not open camera {index}"
+                       + (f" ({last_error})" if last_error else ""))
+
+
 class Camera:
     """Capture thread, capped at CAPTURE_FPS with a real sleep."""
 
@@ -1022,10 +1103,7 @@ class Camera:
                  width=FRAME_WIDTH, height=FRAME_HEIGHT, fps=CAPTURE_FPS):
         import cv2
         self.cv2 = cv2
-        api = cv2.CAP_DSHOW if (backend == "dshow" and hasattr(cv2, "CAP_DSHOW")) else 0
-        self.cap = cv2.VideoCapture(index, api) if api else cv2.VideoCapture(index)
-        if not self.cap.isOpened():
-            raise RuntimeError(f"could not open camera {index}")
+        self.cap, self.backend_used = open_capture(cv2, index, backend)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         try:
@@ -1124,6 +1202,7 @@ class Flags:
         self._look = look_enabled
         self._paused = False
         self._quit = False
+        self.quit_event = threading.Event()
 
     @property
     def preview_visible(self):
@@ -1166,6 +1245,7 @@ class Flags:
     def request_quit(self):
         with self._lock:
             self._quit = True
+        self.quit_event.set()
 
     @property
     def quit_requested(self):
@@ -1209,8 +1289,9 @@ class SharedState:
 
 def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureStateMachine,
                    sequencer: KeySequencer, look: CameraLook, mouse_backend,
-                   shared: SharedState, flags: Flags, stop: threading.Event,
-                   require_focus=True, keywords=GAME_WINDOW_KEYWORDS, debug=False,
+                   watcher: RealMouseWatcher, shared: SharedState, flags: Flags,
+                   stop: threading.Event, require_focus=True,
+                   keywords=GAME_WINDOW_KEYWORDS, debug=False,
                    infer_size=(INFER_WIDTH, INFER_HEIGHT),
                    swap_handedness=SWAP_HANDEDNESS):
     """One inference per captured frame, on the downscaled frame. Never a queue.
@@ -1229,6 +1310,11 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
     was_paused = False
     look_was_on = False
     mouse_failed = False
+    warned_admin = False
+    focus_interval = max(0.0, FOCUS_CHECK_INTERVAL_MS / 1000.0)
+    last_focus_check = -1e9
+    focused = True
+    last_seen_move = watcher.last_real_move
 
     while not stop.is_set():
         landmarker = holder.ensure()
@@ -1237,6 +1323,13 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             continue
         last_seq = seq
         now = time.monotonic()
+
+        # the hook only writes a timestamp; the bookkeeping happens here
+        move_stamp = watcher.last_real_move
+        if move_stamp != last_seen_move:
+            last_seen_move = move_stamp
+            if flags.look_enabled:
+                look.suspend(now)
 
         if flags.paused:
             if not was_paused:
@@ -1258,6 +1351,24 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         elif not look_on and look_was_on:
             look.disable()
             look_was_on = False
+
+        if require_focus:
+            # re-read the window every frame while we are away, cache it while we are in
+            if not focused or now - last_focus_check >= focus_interval:
+                focused = game_is_focused(keywords)
+                last_focus_check = now
+        else:
+            focused = True
+
+        if not focused and not flags.preview_visible:
+            # nothing can fire and nothing is drawn: skip the model entirely
+            machine.reset()
+            with shared.lock:
+                shared.machine_state = machine.state
+                shared.cooldown_left = 0.0
+                shared.hands = []
+                shared.focused = False
+            continue
 
         frame_h, frame_w = frame.shape[:2]
         infer_w, infer_h = infer_size_for(frame_w, frame_h, infer_size)
@@ -1294,7 +1405,11 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
         swing, look_hand = assign_roles(hands, swap_handedness)
         verdict = swing.verdict if swing is not None else HandVerdict()
 
-        focused = game_is_focused(keywords) if require_focus else True
+        if require_focus and verdict.is_web_shooter:
+            # about to act on it: spend the one call that matters on a fresh check
+            focused = game_is_focused(keywords)
+            last_focus_check = now
+
         fired = False
         if focused:
             fired = machine.update(verdict.is_web_shooter, now)
@@ -1303,6 +1418,11 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
 
         if fired:
             sequencer.fire()
+            if not warned_admin:
+                warned_admin = True
+                print("[webswing] first swing sent. If nothing happened in the game, it "
+                      "is probably running as administrator - close both and start "
+                      "run.bat as administrator too.", flush=True)
             if debug:
                 print(f"[webswing] FIRE  capture->fire {((now - t_capture) * 1000):.0f} ms  "
                       f"infer {infer_ms:.1f} ms  {verdict.detail}")
@@ -1487,12 +1607,14 @@ def list_cameras(max_index: int = 6) -> list[int]:
     import cv2
     found = []
     for i in range(max_index):
-        cap = cv2.VideoCapture(i)
         try:
-            if cap.isOpened():
-                ok, _ = cap.read()
-                if ok:
-                    found.append(i)
+            cap, _name = open_capture(cv2, i)
+        except RuntimeError:
+            continue
+        try:
+            ok, _ = cap.read()
+            if ok:
+                found.append(i)
         finally:
             cap.release()
     return found
@@ -1558,10 +1680,7 @@ def main(argv=None) -> int:
     camera.start()
 
     # the real-mouse watcher: hand look stands down whenever he grabs the mouse
-    def on_real_mouse_move():
-        look.suspend(time.monotonic())
-
-    watcher = RealMouseWatcher(on_real_mouse_move)
+    watcher = RealMouseWatcher()
     if not watcher.start():
         print(f"[webswing] could not watch the real mouse ({watcher.error}). Hand "
               "look will not stand down while you use the mouse - use F7 to turn "
@@ -1569,7 +1688,8 @@ def main(argv=None) -> int:
 
     infer = threading.Thread(
         target=inference_loop,
-        args=(camera, holder, machine, sequencer, look, backend, shared, flags, stop),
+        args=(camera, holder, machine, sequencer, look, backend, watcher, shared,
+              flags, stop),
         kwargs={"require_focus": require_focus, "keywords": keywords,
                 "debug": args.debug},
         name="inference", daemon=True)
@@ -1598,9 +1718,9 @@ def main(argv=None) -> int:
     # hotkeys
     try:
         def toggle_look():
+            # hotkey thread: flip the switch and ask for the right model, nothing else
             on = flags.toggle_look()
             holder.request(2 if on else 1)
-            print(f"[webswing] hand camera look {'ON' if on else 'OFF'}")
 
         hotkeys = HotkeyListener(KeyboardLibraryBackend(),
                                  on_toggle_preview=flags.toggle_preview,
@@ -1621,6 +1741,7 @@ def main(argv=None) -> int:
             print("[webswing] starting with the preview hidden because F8 is not "
                   "available. Use --preview to show it anyway.", file=sys.stderr)
 
+    print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
     print("[webswing] running.  F7 hand camera look   F8 preview on/off   "
           "F9 pause/resume   F10 quit")
     print(f"[webswing] keys: jump={KEY_JUMP!r} swing={KEY_SWING!r}  "
@@ -1633,14 +1754,22 @@ def main(argv=None) -> int:
     ui_interval = 1.0 / max(1, UI_REFRESH_HZ)
     next_ui = time.monotonic()
     next_debug = time.monotonic() + 2.0
+    printed_look = flags.look_enabled
 
     try:
         while not stop.is_set() and not flags.quit_requested:
+            if flags.look_enabled != printed_look:
+                printed_look = flags.look_enabled
+                print(f"[webswing] hand camera look {'ON' if printed_look else 'OFF'}",
+                      flush=True)
             if flags.preview_visible:
                 if not visible_now:
                     show_window()
                 now = time.monotonic()
-                if now >= next_ui:
+                if now < next_ui:
+                    # wait for the next redraw, or wake the instant he hits F10
+                    flags.quit_event.wait(min(next_ui - now, 0.05))
+                else:
                     next_ui = now + ui_interval
                     frame, _seq, _t = camera.latest.peek()
                     try:
@@ -1652,13 +1781,11 @@ def main(argv=None) -> int:
                         # window closed from the title bar - carry on headless
                         hide_window()
                         flags.set_preview(False)
-                else:
-                    time.sleep(0.002)
             else:
-                # hidden: no window calls, no drawing, just wait
+                # hidden: no window calls, no drawing, and no CPU while it waits
                 if visible_now:
                     hide_window()
-                time.sleep(0.02)
+                flags.quit_event.wait(0.05)
             if args.debug and time.monotonic() >= next_debug:
                 next_debug = time.monotonic() + 2.0
                 print(f"[webswing] window in front: {foreground_window_title()!r}  "
