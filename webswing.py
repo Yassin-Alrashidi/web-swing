@@ -109,7 +109,7 @@ HOTKEY_TOGGLE_SOUND = "f6"
 
 # --- the fun layer (one switch turns all of it off) ---
 FUN = True                  # False = the bare tool: no sound, no ring, no combo, no summary
-SOUND_ON = True             # a short "thwip" on every swing
+SOUND_ON = False            # the game has its own audio, so the thwip starts muted (F6)
 SOUND_VOLUME = 0.65         # 0.0 - 1.0, baked into the samples (winsound has no volume)
 SOUND_MS = 180              # how long the sound lasts
 SOUND_SAMPLE_RATE = 22050
@@ -1799,6 +1799,29 @@ class SoundPlayer:
             worker.join(timeout=0.5)
 
 
+def build_fun_layer(sound_on: bool = SOUND_ON, fun_on: bool = FUN):
+    """The sound player and combo state as main() builds them.
+
+    The player is built whenever the fun layer is on, even with sound muted: F6
+    has to have something to turn on. SOUND_ON only sets the starting state.
+    """
+    if not fun_on:
+        return None, None
+    sound = SoundPlayer(enabled=sound_on)
+    return sound, FunState(sound)
+
+
+def sound_status_line(sound) -> str:
+    """What the console says about the sound at startup."""
+    if sound is None:
+        return "sound: not built (FUN is off)"
+    if not sound.available:
+        return f"sound off ({sound.error})"
+    if sound.enabled:
+        return f"sound on: {SOUND_MS} ms thwip, F6 mutes it"
+    return f"sound off: F6 turns the {SOUND_MS} ms thwip on"
+
+
 def combo_after(previous: int, last_fire_at: float, now: float,
                 window: float = COMBO_WINDOW_S) -> int:
     """How many swings in a row this swing makes."""
@@ -2117,16 +2140,13 @@ def main(argv=None) -> int:
     started_at = time.monotonic()
 
     # the fun layer: one switch, built once, never in the input path
-    sound = None
-    fun = None
+    sound, fun = build_fun_layer()
     if FUN:
-        if SOUND_ON:
-            sound = SoundPlayer()
-            if sound.available:
-                print(f"[webswing] sound on: {SOUND_MS} ms thwip, F6 mutes it")
-            else:
-                print(f"[webswing] sound off ({sound.error})", file=sys.stderr)
-        fun = FunState(sound)
+        line = sound_status_line(sound)
+        if sound is not None and not sound.available:
+            print(f"[webswing] {line}", file=sys.stderr)
+        else:
+            print(f"[webswing] {line}")
 
     look_start = CAMERA_LOOK_ON_START and not args.safe
     try:
@@ -2203,7 +2223,7 @@ def main(argv=None) -> int:
         def toggle_sound():
             # hotkey thread: flip one bool, nothing else
             if sound is None:
-                print("[webswing] no sound in this build", flush=True)
+                print("[webswing] FUN is off: no sound to toggle", flush=True)
                 return
             on = sound.toggle()
             print(f"[webswing] sound {'on' if on else 'muted'}", flush=True)
@@ -2236,7 +2256,7 @@ def main(argv=None) -> int:
               "watching, no hooks of any kind.")
     print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
     keys_help = "F7 hand camera look   F8 preview on/off   F9 pause/resume   F10 quit"
-    if sound is not None:
+    if sound is not None:      # muted or not, F6 is the key that changes it
         keys_help = "F6 sound on/off   " + keys_help
     print(f"[webswing] running.  {keys_help}")
     print(f"[webswing] keys: jump={KEY_JUMP!r} swing={KEY_SWING!r}  "

@@ -1070,7 +1070,7 @@ class TestSoundPlayer(unittest.TestCase):
     def test_it_actually_plays_through_a_winssound_that_refuses_memory_plus_async(self):
         # the fake raises on SND_MEMORY|SND_ASYNC, exactly like CPython does
         fake = FakeWinSound()
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         self.assertTrue(player.play())
         self.assertTrue(wait_for(lambda: player.plays == 1),
                         "the sound never reached the device")
@@ -1079,7 +1079,7 @@ class TestSoundPlayer(unittest.TestCase):
 
     def test_memory_and_async_are_never_asked_for_together(self):
         fake = FakeWinSound()
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         for _ in range(3):
             player.play()
             wait_for(lambda: player.plays >= 1)
@@ -1091,7 +1091,7 @@ class TestSoundPlayer(unittest.TestCase):
 
     def test_the_fire_path_does_not_wait_for_the_sound(self):
         fake = FakeWinSound(seconds=0.2)
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         start = time.monotonic()
         self.assertTrue(player.play())
         elapsed = time.monotonic() - start
@@ -1100,7 +1100,7 @@ class TestSoundPlayer(unittest.TestCase):
 
     def test_one_failed_play_does_not_mute_the_tool(self):
         fake = FakeWinSound(explode_times=1)
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         player.play()
         self.assertTrue(wait_for(lambda: player.failures == 1))
         self.assertTrue(player.available, "a single failure must not disable sound")
@@ -1110,7 +1110,7 @@ class TestSoundPlayer(unittest.TestCase):
 
     def test_muted_means_nothing_is_played(self):
         fake = FakeWinSound()
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         self.assertFalse(player.toggle())
         self.assertFalse(player.play())
         time.sleep(0.05)
@@ -1120,15 +1120,30 @@ class TestSoundPlayer(unittest.TestCase):
         self.assertTrue(wait_for(lambda: player.plays == 1))
 
     def test_no_winsound_module_is_not_fatal(self):
-        player = ws.SoundPlayer(winsound_module=None)
+        player = ws.SoundPlayer(enabled=True, winsound_module=None)
         if sys.platform == "win32":
             self.skipTest("this box has winsound")
         self.assertFalse(player.available)
         self.assertFalse(player.play())
 
-    def test_the_worker_is_a_daemon_and_stops_cleanly(self):
+    def test_the_default_is_off(self):
+        player = ws.SoundPlayer(winsound_module=FakeWinSound())
+        self.assertFalse(player.enabled)
+        self.assertFalse(ws.SOUND_ON, "the game has its own audio: muted by default")
+        self.assertFalse(player.play())
+
+    def test_f6_turns_a_default_player_on(self):
         fake = FakeWinSound()
         player = ws.SoundPlayer(winsound_module=fake)
+        self.assertTrue(player.toggle(), "F6 on a muted player must turn it on")
+        self.assertTrue(player.play())
+        self.assertTrue(wait_for(lambda: player.plays == 1))
+        self.assertFalse(player.toggle(), "F6 again must mute it")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_the_worker_is_a_daemon_and_stops_cleanly(self):
+        fake = FakeWinSound()
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         player.play()
         self.assertTrue(wait_for(lambda: player.plays == 1))
         worker = player._worker
@@ -1136,6 +1151,40 @@ class TestSoundPlayer(unittest.TestCase):
         player.stop()
         self.assertTrue(wait_for(lambda: not worker.is_alive(), timeout=1.0))
         self.assertTrue(player._stop.is_set())
+
+
+class TestFunLayerWiring(unittest.TestCase):
+    """What main() builds: the player exists even when it starts muted."""
+
+    def test_a_muted_player_is_still_built_and_reachable(self):
+        sound, fun = ws.build_fun_layer(sound_on=False, fun_on=True)
+        self.assertIsNotNone(sound, "F6 would have nothing to turn on")
+        self.assertIs(fun.sound, sound)
+        self.assertFalse(sound.enabled)
+        self.assertTrue(sound.toggle())
+        self.assertTrue(sound.enabled)
+
+    def test_fun_off_builds_nothing(self):
+        sound, fun = ws.build_fun_layer(sound_on=True, fun_on=False)
+        self.assertIsNone(sound)
+        self.assertIsNone(fun)
+
+    def test_the_default_layer_is_silent_but_present(self):
+        sound, fun = ws.build_fun_layer()
+        self.assertIsNotNone(sound)
+        self.assertFalse(sound.enabled)
+
+    def test_the_status_line_matches_the_state(self):
+        class Fake:
+            def __init__(self, enabled, available=True, error=None):
+                self.enabled, self.available, self.error = enabled, available, error
+        self.assertIn("F6", ws.sound_status_line(Fake(False)))
+        self.assertIn("off", ws.sound_status_line(Fake(False)))
+        self.assertIn("on", ws.sound_status_line(Fake(True)))
+        self.assertIn("F6 mutes", ws.sound_status_line(Fake(True)))
+        self.assertIn("sound off", ws.sound_status_line(Fake(True, available=False,
+                                                           error="no device")))
+        self.assertIn("FUN is off", ws.sound_status_line(None))
 
 
 class TestCombo(unittest.TestCase):
@@ -1159,7 +1208,7 @@ class TestCombo(unittest.TestCase):
 
     def test_state_counts_and_keeps_the_best(self):
         fake = FakeWinSound()
-        player = ws.SoundPlayer(winsound_module=fake)
+        player = ws.SoundPlayer(enabled=True, winsound_module=fake)
         fun = ws.FunState(player)
         for now in (10.0, 11.0, 12.0, 20.0):
             fun.on_fire(now)
