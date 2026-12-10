@@ -811,6 +811,174 @@ class TestDebugReasons(unittest.TestCase):
         self.assertEqual(ws.rejection_reason(machine, fixture_read("HORNS_PHOTO")), "")
 
 
+# ---------------------------------------------------------------------------
+# 4.3: leaving the game alone
+# ---------------------------------------------------------------------------
+
+class FakeCv2:
+    """Just enough of cv2 to watch what the camera is asked for."""
+
+    def __init__(self, fourcc_ok=True):
+        self.threads = None
+        self.optimized = None
+        self.fourcc_ok = fourcc_ok
+
+    def setNumThreads(self, n):
+        self.threads = n
+
+    def setUseOptimized(self, on):
+        self.optimized = on
+
+    def VideoWriter_fourcc(self, *code):
+        return "FOURCC:" + "".join(code)
+
+
+class FakeCapture:
+    """A camera that says yes to everything and writes down what it was asked."""
+
+    def __init__(self, accept=True):
+        self.accept = accept
+        self.set_calls = []
+
+    def set(self, prop, value):
+        self.set_calls.append((prop, value))
+        return self.accept
+
+    def isOpened(self):
+        return True
+
+
+class TestLightness(unittest.TestCase):
+    def test_opencv_is_held_to_one_thread(self):
+        fake = FakeCv2()
+        line = ws.tame_opencv(fake)
+        self.assertEqual(fake.threads, 1, "opencv would open a thread per core")
+        self.assertFalse(fake.optimized, "the fast dispatch path is turned off")
+        self.assertIn("1 thread", line)
+
+    def test_opencv_that_refuses_is_reported_and_not_fatal(self):
+        class Angry:
+            def setNumThreads(self, n):
+                raise RuntimeError("no")
+
+            def setUseOptimized(self, on):
+                raise RuntimeError("no")
+
+        self.assertIn("could not be set", ws.tame_opencv(Angry()))
+
+    def test_the_camera_is_asked_for_mjpg_before_the_size(self):
+        import cv2
+        cap = FakeCapture()
+        used = ws.configure_capture(cap, cv2, 480, 360, 30, True)
+        props = [prop for prop, _value in cap.set_calls]
+        self.assertEqual(used, "MJPG")
+        self.assertEqual(props[0], cv2.CAP_PROP_FOURCC, "the format comes first")
+        self.assertEqual(props[1:3], [cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT])
+        self.assertEqual(cap.set_calls[1][1], 480)
+        self.assertEqual(cap.set_calls[2][1], 360)
+
+    def test_a_camera_that_refuses_mjpg_still_runs(self):
+        import cv2
+        cap = FakeCapture(accept=False)
+        self.assertEqual(ws.configure_capture(cap, cv2, 320, 240, 30, True), "default")
+        self.assertEqual([prop for prop, _v in cap.set_calls][1:3],
+                         [cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT])
+
+    def test_the_frame_is_smaller_than_4_2_asked_for(self):
+        self.assertLessEqual(ws.FRAME_WIDTH * ws.FRAME_HEIGHT, 480 * 360)
+        self.assertLessEqual(ws.PREVIEW_WIDTH * ws.PREVIEW_HEIGHT, 320 * 240)
+        self.assertLessEqual(ws.LITE_FRAME_WIDTH * ws.LITE_FRAME_HEIGHT, 320 * 240)
+
+    def test_the_perf_line_says_both_rates_and_the_cost(self):
+        line = ws.perf_line(29.8, 14, 1.0, 6.3)
+        self.assertIn("camera 29.8 fps", line)
+        self.assertIn("analysis 14.0 fps", line)
+        self.assertIn("6.3 ms per frame", line)
+        self.assertIn("camera   -  fps", ws.perf_line(None, 0, 1.0, 0.0))
+
+
+class TestThePreset(unittest.TestCase):
+    def test_the_default_is_the_light_one(self):
+        width, height, every = ws.preset(ws.build_parser().parse_args([]))
+        self.assertEqual((width, height, every), (480, 360, 2))
+
+    def test_lite_asks_for_less(self):
+        width, height, every = ws.preset(ws.build_parser().parse_args(["--lite"]))
+        self.assertEqual((width, height, every), (320, 240, 3))
+
+    def test_a_number_given_by_hand_wins(self):
+        width, height, every = ws.preset(ws.build_parser().parse_args(["--every", "4"]))
+        self.assertEqual(every, 4)
+        self.assertEqual((width, height), (480, 360))
+
+    def test_a_nonsense_number_cannot_stop_the_loop(self):
+        self.assertEqual(ws.preset(ws.build_parser().parse_args(["--every", "0"]))[2], 1)
+        self.assertEqual(ws.preset(ws.build_parser().parse_args(["--every", "-3"]))[2], 1)
+
+
+class TestFrameSkipping(unittest.TestCase):
+    def run_loop(self, frames, every, landmarks=None, preview=None, preview_every=3,
+                 seconds=0.45):
+        backend = ws.RecordingKeyBackend()
+        keys = ws.KeyRouter(backend, tap_s=0.02, tick_s=0.005)
+        keys.start()
+        camera = FakeCamera([blank_frame() for _ in range(frames)])
+        landmarker = FakeLandmarker(landmarks or fixture_landmarks("HORNS_PHOTO"))
+        holder = FakeHolder(landmarker)
+        stop = threading.Event()
+        camera.start()
+        thread = threading.Thread(
+            target=ws.inference_loop,
+            args=(camera, holder, keys, stop),
+            kwargs=dict(log=lambda *a, **k: None, analyse_every=every,
+                        preview_every=preview_every, profile=False, preview=preview),
+            daemon=True)
+        thread.start()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(0.005)
+        stop.set()
+        thread.join(timeout=3.0)
+        camera.stop()
+        keys.stop()
+        return keys, landmarker
+
+    def test_the_model_does_not_run_on_every_frame(self):
+        _keys, landmarker = self.run_loop(frames=16, every=2)
+        self.assertLess(landmarker.calls, 16, "the model still ran on every frame")
+        self.assertGreaterEqual(landmarker.calls, 4)
+
+    def test_every_second_frame_still_reads_the_pose(self):
+        keys, landmarker = self.run_loop(frames=16, every=2)
+        self.assertEqual(keys.state, WEB)
+        self.assertIn("shift", keys.down)
+
+    def test_every_third_frame_still_reads_the_pose(self):
+        keys, _landmarker = self.run_loop(frames=24, every=3)
+        self.assertEqual(keys.state, WEB)
+
+    def test_skipping_frames_does_not_skip_the_keys(self):
+        # A fist after the pose must still lift everything, on the same wiring.
+        keys, _landmarker = self.run_loop(frames=16, every=2)
+        self.assertEqual(keys.down, frozenset({"shift"}), "the web is held")
+
+    def test_the_preview_is_not_redrawn_on_every_analysed_frame(self):
+        class CountingPreview:
+            def __init__(self):
+                self.shows = 0
+
+            def show(self, image):
+                self.shows += 1
+                return None
+
+        preview = CountingPreview()
+        _keys, landmarker = self.run_loop(frames=20, every=1, preview=preview,
+                                          preview_every=4)
+        self.assertGreaterEqual(preview.shows, 1, "the preview never drew anything")
+        self.assertLess(preview.shows, landmarker.calls,
+                        "the preview was redrawn on every analysed frame")
+
+
 class TestCameraFailure(unittest.TestCase):
     def test_a_camera_that_dies_says_so_and_stops(self):
         lines = []
@@ -866,8 +1034,8 @@ class TestScope(unittest.TestCase):
             self.source = fh.read()
         self.lower = code_only(self.source)
 
-    def test_version_is_4_2(self):
-        self.assertEqual(ws.VERSION, "4.2")
+    def test_version_is_4_3(self):
+        self.assertEqual(ws.VERSION, "4.3")
 
     def test_there_is_no_focus_check_left(self):
         for needle in ("getforegroundwindow", "getactivewindow", "game_is_focused",
@@ -886,6 +1054,12 @@ class TestScope(unittest.TestCase):
         refused = ws.SendInputBackend(user32=FakeUser32(send_result=0))
         refused.press("space")
         self.assertEqual(ws.keys_line(refused), "keys: keybd_event   sent 0")
+
+    def test_the_keys_line_finds_the_backend_behind_the_router(self):
+        # 4.2 printed "keys: keys": the loop holds the router, not the backend.
+        backend = ws.SendInputBackend(user32=FakeUser32(send_result=1))
+        router = ws.KeyRouter(backend, tick_s=0.005)
+        self.assertEqual(ws.keys_line(router), "keys: sendinput   sent 0")
         image = ws.render_preview(scene(), None, ws.HandState.OFF, "NOTHING",
                                   keys=ws.keys_line(backend))
         self.assertEqual(image.shape[2], 3, "the key line draws without breaking the frame")

@@ -1,4 +1,4 @@
-"""Web Swing 4.0 - one gesture, two keys, nothing else.
+"""Web Swing 4.3 - one gesture, two keys, nothing else.
 
 Hold up your index finger and your little finger (the web-shooter pose) and the
 tool presses the jump key and the web key together, in the same tick. Show the
@@ -12,6 +12,11 @@ nothing here takes the focus away from the game.
 
 One hand is read, one frame at a time, on a 320x240 copy of the picture. Frames
 are never queued: a slow model means fewer frames read, not a backlog.
+
+4.3 is about leaving the game alone: OpenCV is held to one thread, the camera is
+asked for a smaller picture and for MJPG (which is what lets a cheap webcam give
+30 fps instead of 7), and the model runs on every second frame. The frames it
+skips reuse the last answer, so the gestures and the keys are exactly the same.
 """
 
 import argparse
@@ -25,14 +30,17 @@ import urllib.request
 
 import numpy as np
 
-VERSION = "4.2"
+VERSION = "4.3"
 
 # --- camera ---
 CAMERA_INDEX = 0
-FRAME_WIDTH = 640
-FRAME_HEIGHT = 480
+FRAME_WIDTH = 480             # 4.2 asked for 640x480 and the capture thread paid for it
+FRAME_HEIGHT = 360
+LITE_FRAME_WIDTH = 320
+LITE_FRAME_HEIGHT = 240
 CAPTURE_FPS = 30
 CAMERA_BACKEND = "dshow"
+CAMERA_MJPG = True            # uncompressed YUY2 caps a USB2 webcam at about 7 fps
 STALE_FRAME_RELEASE_S = 0.5   # no new picture this long -> no key stays down
 
 # --- the model ---
@@ -53,10 +61,15 @@ TAP_HOLD_MS = 40              # the jump is a tap: down this long, then up
 KEY_TICK_MS = 10              # how often the key thread sends what it was asked for
 
 # --- the preview window ---
-PREVIEW_WIDTH = 400
-PREVIEW_HEIGHT = 300
+PREVIEW_WIDTH = 320
+PREVIEW_HEIGHT = 240
+PREVIEW_EVERY = 3             # redraw the preview on this many analysed frames
 PREVIEW_WINDOW = f"Web Swing {VERSION}"
 NO_HAND_LOG_S = 2.0           # say "no hand in view" this often, not every frame
+
+# --- how often the model runs ---
+ANALYSE_EVERY = 2             # analyse every Nth frame; the skipped ones reuse the last answer
+LITE_ANALYSE_EVERY = 3
 
 # --- the gesture ---
 CONFIRM_FRAMES = 2            # frames the pose has to agree before it fires
@@ -879,6 +892,29 @@ class LandmarkerHolder:
 # Camera + inference threads
 # ---------------------------------------------------------------------------
 
+def tame_opencv(cv2_module=None) -> str:
+    """Hold OpenCV to one thread and off the fast-dispatch path.
+
+    OpenCV starts one worker thread per core for ordinary calls like resize, and
+    every one of them competes with the game. These pictures are tiny, so a
+    single thread is enough. Returns a line saying what was set.
+    """
+    if cv2_module is None:
+        import cv2 as cv2_module
+    done = []
+    try:
+        cv2_module.setNumThreads(1)
+        done.append("1 thread")
+    except Exception:
+        pass
+    try:
+        cv2_module.setUseOptimized(False)
+        done.append("fast dispatch off")
+    except Exception:
+        pass
+    return "opencv: " + (", ".join(done) if done else "could not be set")
+
+
 class LatestFrame:
     """Single slot between capture and inference: newest frame only, no queue."""
 
@@ -945,6 +981,32 @@ def open_capture(cv2_module, index: int, backend: str = CAMERA_BACKEND):
                        + (f" ({last_error})" if last_error else ""))
 
 
+def configure_capture(cap, cv2_module, width, height, fps=CAPTURE_FPS,
+                      mjpg=CAMERA_MJPG) -> str:
+    """What the camera is asked for, in the order that matters. Returns the format.
+
+    MJPG before the size: an uncompressed stream is what holds a USB2 webcam to
+    about 7 fps at 640x480, and 7 fps of camera is 7 fps of game input however
+    fast the model is.
+    """
+    format_used = "default"
+    if mjpg:
+        try:
+            fourcc = cv2_module.VideoWriter_fourcc(*"MJPG")
+            if cap.set(cv2_module.CAP_PROP_FOURCC, fourcc):
+                format_used = "MJPG"
+        except Exception:
+            pass
+    cap.set(cv2_module.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2_module.CAP_PROP_FRAME_HEIGHT, height)
+    try:
+        cap.set(cv2_module.CAP_PROP_FPS, fps)
+        cap.set(cv2_module.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+    return format_used
+
+
 def open_camera(make, preferred=CAMERA_INDEX, alternates=(1, 2, 3)):
     """Open a camera: the usual one, then the next ones if it will not answer.
 
@@ -969,17 +1031,15 @@ class Camera:
     """Capture thread, capped at CAPTURE_FPS with a real sleep."""
 
     def __init__(self, index=CAMERA_INDEX, backend=CAMERA_BACKEND,
-                 width=FRAME_WIDTH, height=FRAME_HEIGHT, fps=CAPTURE_FPS):
+                 width=FRAME_WIDTH, height=FRAME_HEIGHT, fps=CAPTURE_FPS,
+                 mjpg=CAMERA_MJPG):
         import cv2
         self.cv2 = cv2
+        self.opencv_note = tame_opencv(cv2)
         self.cap, self.backend_used = open_capture(cv2, index, backend)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        try:
-            self.cap.set(cv2.CAP_PROP_FPS, fps)
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
+        self.format_used = configure_capture(self.cap, cv2, width, height, fps, mjpg)
+        self.requested = (int(width), int(height))
+        self.size = (int(width), int(height))
         self.latest = LatestFrame()
         self.error = None
         self.fps = 0.0
@@ -1175,22 +1235,39 @@ def render_preview(frame, read=None, state: str = HandState.OFF,
                 colour = (60, 60, 255) if index in FINGERTIPS else (245, 245, 245)
                 cv2.circle(canvas, point, 3, colour, -1, cv2.LINE_AA)
 
-    # top bar: the last command that went to the game
+    # top bar: the last command that went to the game. The text is made to fit
+    # the bar, because at 320 wide "SHIFT DOWN + SPACE DOWN" is nearly the width.
     cv2.rectangle(canvas, (0, 0), (PREVIEW_WIDTH, 30), (28, 28, 28), -1)
     active = last_command not in ("", "NOTHING")
-    cv2.putText(canvas, f"SENT: {last_command}", (8, 22), cv2.FONT_HERSHEY_DUPLEX,
-                0.62, (80, 240, 80) if active else (200, 200, 200), 1, cv2.LINE_AA)
-    if fps:
-        cv2.putText(canvas, f"{fps:4.1f} fps", (PREVIEW_WIDTH - 74, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA)
+    label = f"SENT: {last_command}"
+    scale = 0.62
+    while scale > 0.4:
+        (label_w, _label_h), _label_base = cv2.getTextSize(
+            label, cv2.FONT_HERSHEY_DUPLEX, scale, 1)
+        if label_w <= PREVIEW_WIDTH - 12:
+            break
+        scale -= 0.04
+    cv2.putText(canvas, label, (8, 22), cv2.FONT_HERSHEY_DUPLEX, scale,
+                (80, 240, 80) if active else (200, 200, 200), 1, cv2.LINE_AA)
 
-    # just under it: which call is carrying the keys, and how many have gone out
+    # just under it: which call is carrying the keys, how many have gone out, and
+    # the camera rate on the right of the same row.
+    row_bottom = 44
     if keys:
         (keys_w, keys_h), _keys_base = cv2.getTextSize(
             keys, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
-        cv2.rectangle(canvas, (4, 34), (14 + keys_w, 44 + keys_h), (28, 28, 28), -1)
+        row_bottom = 44 + keys_h
+        cv2.rectangle(canvas, (4, 34), (14 + keys_w, row_bottom), (28, 28, 28), -1)
         cv2.putText(canvas, keys, (9, 40 + keys_h), cv2.FONT_HERSHEY_SIMPLEX,
                     0.42, (170, 170, 170), 1, cv2.LINE_AA)
+    if fps:
+        (fps_w, fps_h), _fps_base = cv2.getTextSize(
+            f"{fps:4.1f} fps", cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        cv2.rectangle(canvas, (PREVIEW_WIDTH - 12 - fps_w, 34),
+                      (PREVIEW_WIDTH - 4, row_bottom), (28, 28, 28), -1)
+        cv2.putText(canvas, f"{fps:4.1f} fps",
+                    (PREVIEW_WIDTH - 8 - fps_w, 40 + fps_h),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (170, 170, 170), 1, cv2.LINE_AA)
 
     # bottom bar: what the hand is being read as
     cv2.rectangle(canvas, (0, PREVIEW_HEIGHT - 26), (PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -1313,10 +1390,20 @@ class PreviewWindow:
 # The loop
 # ---------------------------------------------------------------------------
 
+def perf_line(camera_fps=None, analysed: int = 0, seconds: float = 1.0,
+              infer_ms: float = 0.0) -> str:
+    """One line a second: what the camera gives, what the model costs."""
+    cam = "  - " if camera_fps is None else f"{camera_fps:4.1f}"
+    rate = (analysed / seconds) if seconds > 0 else 0.0
+    return (f"[perf] camera {cam} fps | analysis {rate:4.1f} fps | "
+            f"{infer_ms:4.1f} ms per frame")
+
+
 def keys_line(backend) -> str:
     """The small preview line: which call carries the keys, and how many went out."""
-    method = getattr(backend, "method", None) or getattr(backend, "name", "keys")
-    sent = getattr(backend, "sent", None)
+    target = getattr(backend, "backend", backend)     # the loop holds the router
+    method = getattr(target, "method", None) or getattr(target, "name", None) or "keys"
+    sent = getattr(target, "sent", None)
     if sent is None:
         return f"keys: {method}"
     return f"keys: {method}   sent {sent}"
@@ -1340,8 +1427,14 @@ def rejection_reason(machine, read) -> str:
 
 def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
                    commands=None, infer_size=(INFER_WIDTH, INFER_HEIGHT),
-                   debug=False, log=print):
-    """One frame at a time, newest only. The keys change on the frame the hand changes."""
+                   debug=False, log=print, analyse_every=ANALYSE_EVERY,
+                   preview_every=PREVIEW_EVERY, profile=True):
+    """One frame at a time, newest only. The keys change on the frame the hand changes.
+
+    The model runs on every `analyse_every` frame and not on the others: a frame
+    that is not analysed changes nothing, the answer from the last analysed frame
+    stands, so the gestures and the keys are the same as analysing every frame.
+    """
     import cv2
     import mediapipe as mp
 
@@ -1351,6 +1444,8 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
         commands = CommandLog(log)
     if getattr(keys, "on_send", None) is None:
         keys.on_send = commands
+    every = max(1, int(analyse_every))
+    show_every = max(1, int(preview_every))
 
     last_seq = -1
     last_frame_at = time.monotonic()
@@ -1358,6 +1453,16 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
     last_reason = ""
     last_reason_at = 0.0
     state = HandState.OFF
+    seen = 0                     # camera frames looked at
+    analysed = 0                 # frames the model actually ran on
+    drawn = 0                    # last analysed frame the preview was redrawn on
+    shown_state = None
+    shown_command = None
+    infer_ms = 0.0
+    started_at = time.monotonic()
+    window_start = started_at
+    window_analysed = 0
+    slow_camera_said = False
     while not stop.is_set():
         landmarker = holder.ensure()
         if landmarker is None:
@@ -1367,6 +1472,18 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
         if error:
             log(f"[webswing] the camera stopped: {error}")
             break
+
+        now = time.monotonic()
+        if profile and now - window_start >= 1.0:
+            log(perf_line(getattr(camera, "fps", None), window_analysed,
+                          now - window_start, infer_ms))
+            window_start = now
+            window_analysed = 0
+            camera_fps = getattr(camera, "fps", None) or 0.0
+            if not slow_camera_said and now - started_at >= 4.0 and 0 < camera_fps < 12:
+                slow_camera_said = True
+                log(f"[webswing] the camera is only giving {camera_fps:.0f} fps: a dark room, "
+                    "a slow USB port, or another program holding it. --lite asks it for less.")
 
         frame, seq, _t = camera.latest.wait_newer_than(last_seq, timeout=0.2)
         if frame is None or seq == last_seq:
@@ -1379,12 +1496,18 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
             continue
         last_seq = seq
         last_frame_at = time.monotonic()
-        now = time.monotonic()
+        seen += 1
+        if seen % every:
+            continue            # not an analysed frame: the last answer stands
 
         small = cv2.resize(frame, infer_size, interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        started = time.perf_counter()
         result = landmarker.detect_for_video(image, int(now * 1000))
+        infer_ms = (time.perf_counter() - started) * 1000.0
+        analysed += 1
+        window_analysed += 1
         read = read_hand(result, infer_size[0], infer_size[1])
 
         wanted = machine.update(read.is_pose, read.is_flat, read.pitch, now)
@@ -1404,13 +1527,17 @@ def inference_loop(camera, holder, keys, stop, machine=None, preview=None,
                 last_reason_at = now
 
         if preview is not None:
-            key = preview.show(render_preview(
-                frame, read, state, commands.last,
-                fps=getattr(camera, "fps", None),
-                note="" if read.hand_present else "no hand in view",
-                keys=keys_line(keys)))
-            if key in (ord("q"), 27):
-                stop.set()
+            changed = (state != shown_state or commands.last != shown_command)
+            if changed or drawn == 0 or analysed - drawn >= show_every:
+                drawn = analysed
+                shown_state, shown_command = state, commands.last
+                key = preview.show(render_preview(
+                    frame, read, state, commands.last,
+                    fps=getattr(camera, "fps", None),
+                    note="" if read.hand_present else "no hand in view",
+                    keys=keys_line(keys)))
+                if key in (ord("q"), 27):
+                    stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -1433,8 +1560,29 @@ def build_parser():
                         help="run without the small preview window")
     parser.add_argument("--debug", action="store_true",
                         help="print why a frame did not count as a gesture")
+    parser.add_argument("--every", type=int, default=None,
+                        help="run the model on every Nth frame (default 2, or 3 with --lite)")
+    parser.add_argument("--lite", action="store_true",
+                        help="the light preset: a 320x240 camera, the model on every third "
+                             "frame, a smaller preview")
     parser.add_argument("--version", action="version", version=f"webswing {VERSION}")
     return parser
+
+
+def preset(args) -> tuple:
+    """(camera width, camera height, analyse every Nth frame) for these flags.
+
+    Nothing here is a setting he has to work out: the default is already the
+    light one, and --lite asks for less again.
+    """
+    lite = bool(getattr(args, "lite", False))
+    chosen = getattr(args, "every", None)
+    every = (int(chosen) if chosen is not None
+             else (LITE_ANALYSE_EVERY if lite else ANALYSE_EVERY))
+    every = max(1, every)
+    width = LITE_FRAME_WIDTH if lite else FRAME_WIDTH
+    height = LITE_FRAME_HEIGHT if lite else FRAME_HEIGHT
+    return width, height, every
 
 
 def make_backend(args):
@@ -1456,6 +1604,13 @@ def main(argv=None):
 
     print(f"[webswing] {describe_input_structs()}")
     try:
+        import cv2
+        print(f"[webswing] {tame_opencv(cv2)}")
+    except Exception as exc:
+        print(f"[webswing] opencv could not be tamed ({exc})", file=sys.stderr)
+
+    width, height, every = preset(args)
+    try:
         backend = make_backend(args)
     except Exception as exc:
         print(f"[webswing] key sending could not be set up: {exc}", file=sys.stderr)
@@ -1475,12 +1630,14 @@ def main(argv=None):
             print(f"[webswing] the hand model could not be loaded: {exc}", file=sys.stderr)
             return 2
         try:
-            camera, index = open_camera(lambda i: Camera(i))
+            camera, index = open_camera(
+                lambda i: Camera(i, width=width, height=height))
         except Exception as exc:
             print(f"[webswing] the camera could not be opened: {exc}", file=sys.stderr)
             return 2
         camera.start()
-        print(f"[webswing] camera {index} is running; watching for the pose.")
+        print(f"[webswing] camera {index} is running at {width}x{height} "
+              f"({getattr(camera, 'format_used', 'default')}); watching for the pose.")
         print("[webswing] index + little finger up: jump and hold the web.")
         print("[webswing] flat palm tipped forward: walk. Flat palm level: run.")
         print("[webswing] closed fist: everything stops.")
@@ -1496,7 +1653,7 @@ def main(argv=None):
         keys.on_send = commands
         inference_loop(camera, holder, keys=keys, stop=stop,
                        machine=HandState(), preview=preview, commands=commands,
-                       debug=args.debug)
+                       debug=args.debug, analyse_every=every)
         if getattr(camera, "error", None):
             print(f"[webswing] the camera stopped answering: {camera.error}. "
                   "Check it is still plugged in and not used by another program, "
