@@ -1004,17 +1004,37 @@ class TestArguments(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class FakeWinSound:
+    """Mimics CPython's winsound, including what it refuses to do."""
+
     SND_MEMORY = 0x0004
     SND_ASYNC = 0x0001
+    SND_FILENAME = 0x00020000
 
-    def __init__(self, explode=False):
+    def __init__(self, explode_times=0, seconds=0.0):
         self.calls = []
-        self.explode = explode
+        self.explode_times = explode_times
+        self.seconds = seconds
 
     def PlaySound(self, data, flags):
-        if self.explode:
+        if (flags & self.SND_MEMORY) and (flags & self.SND_ASYNC):
+            # exactly what PC/winsound.c does, before it ever reaches the API
+            raise RuntimeError("Cannot play asynchronously from memory")
+        if self.explode_times > 0:
+            self.explode_times -= 1
             raise RuntimeError("no audio device")
+        if self.seconds:
+            time.sleep(self.seconds)
         self.calls.append((data, flags))
+
+
+def wait_for(predicate, timeout=2.0):
+    """Give the sound thread a moment to do its work."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
 
 
 class TestThwip(unittest.TestCase):
@@ -1047,30 +1067,57 @@ class TestThwip(unittest.TestCase):
 
 
 class TestSoundPlayer(unittest.TestCase):
-    def test_play_uses_memory_and_async(self):
+    def test_it_actually_plays_through_a_winssound_that_refuses_memory_plus_async(self):
+        # the fake raises on SND_MEMORY|SND_ASYNC, exactly like CPython does
         fake = FakeWinSound()
         player = ws.SoundPlayer(winsound_module=fake)
-        self.assertTrue(player.available)
         self.assertTrue(player.play())
+        self.assertTrue(wait_for(lambda: player.plays == 1),
+                        "the sound never reached the device")
         self.assertEqual(len(fake.calls), 1)
-        data, flags = fake.calls[0]
-        self.assertEqual(flags, fake.SND_MEMORY | fake.SND_ASYNC)
-        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(player.failures, 0)
 
-    def test_muted_means_no_call(self):
+    def test_memory_and_async_are_never_asked_for_together(self):
+        fake = FakeWinSound()
+        player = ws.SoundPlayer(winsound_module=fake)
+        for _ in range(3):
+            player.play()
+            wait_for(lambda: player.plays >= 1)
+        self.assertTrue(fake.calls)
+        for _data, flags in fake.calls:
+            self.assertTrue(flags & fake.SND_MEMORY)
+            self.assertFalse(flags & fake.SND_ASYNC,
+                             "SND_MEMORY|SND_ASYNC raises RuntimeError in CPython")
+
+    def test_the_fire_path_does_not_wait_for_the_sound(self):
+        fake = FakeWinSound(seconds=0.2)
+        player = ws.SoundPlayer(winsound_module=fake)
+        start = time.monotonic()
+        self.assertTrue(player.play())
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.05, "play() blocked the swing")
+        self.assertTrue(wait_for(lambda: player.plays == 1), "the sound never played")
+
+    def test_one_failed_play_does_not_mute_the_tool(self):
+        fake = FakeWinSound(explode_times=1)
+        player = ws.SoundPlayer(winsound_module=fake)
+        player.play()
+        self.assertTrue(wait_for(lambda: player.failures == 1))
+        self.assertTrue(player.available, "a single failure must not disable sound")
+        self.assertTrue(player.play())
+        self.assertTrue(wait_for(lambda: player.plays == 1), "the next swing was silent")
+        self.assertEqual(player.failures, 1)
+
+    def test_muted_means_nothing_is_played(self):
         fake = FakeWinSound()
         player = ws.SoundPlayer(winsound_module=fake)
         self.assertFalse(player.toggle())
         self.assertFalse(player.play())
+        time.sleep(0.05)
         self.assertEqual(fake.calls, [])
         self.assertTrue(player.toggle())
         self.assertTrue(player.play())
-
-    def test_a_broken_audio_device_is_swallowed(self):
-        player = ws.SoundPlayer(winsound_module=FakeWinSound(explode=True))
-        self.assertFalse(player.play())
-        self.assertIn("no audio device", player.error)
-        self.assertFalse(player.available)
+        self.assertTrue(wait_for(lambda: player.plays == 1))
 
     def test_no_winsound_module_is_not_fatal(self):
         player = ws.SoundPlayer(winsound_module=None)
@@ -1078,6 +1125,17 @@ class TestSoundPlayer(unittest.TestCase):
             self.skipTest("this box has winsound")
         self.assertFalse(player.available)
         self.assertFalse(player.play())
+
+    def test_the_worker_is_a_daemon_and_stops_cleanly(self):
+        fake = FakeWinSound()
+        player = ws.SoundPlayer(winsound_module=fake)
+        player.play()
+        self.assertTrue(wait_for(lambda: player.plays == 1))
+        worker = player._worker
+        self.assertTrue(worker.daemon, "a non-daemon worker would hold the process open")
+        player.stop()
+        self.assertTrue(wait_for(lambda: not worker.is_alive(), timeout=1.0))
+        self.assertTrue(player._stop.is_set())
 
 
 class TestCombo(unittest.TestCase):
@@ -1101,13 +1159,14 @@ class TestCombo(unittest.TestCase):
 
     def test_state_counts_and_keeps_the_best(self):
         fake = FakeWinSound()
-        fun = ws.FunState(ws.SoundPlayer(winsound_module=fake))
+        player = ws.SoundPlayer(winsound_module=fake)
+        fun = ws.FunState(player)
         for now in (10.0, 11.0, 12.0, 20.0):
             fun.on_fire(now)
         self.assertEqual(fun.session_swings, 4)
         self.assertEqual(fun.best_combo, 3)
         self.assertEqual(fun.combo, 1)
-        self.assertEqual(len(fake.calls), 4)
+        self.assertTrue(wait_for(lambda: player.plays >= 1), "no sound came out")
 
     def test_tick_expires_a_stale_combo(self):
         fun = ws.FunState(None)

@@ -1711,14 +1711,28 @@ def make_thwip(volume: float = SOUND_VOLUME, ms: int = SOUND_MS,
 
 
 class SoundPlayer:
-    """Plays the cached thwip asynchronously. Never blocks, never raises into a fire."""
+    """Plays the cached thwip without ever blocking the fire path.
+
+    CPython's winsound refuses SND_MEMORY together with SND_ASYNC - it raises
+    "Cannot play asynchronously from memory" before the call ever reaches the
+    API - so a memory image can only be played by blocking. The blocking play
+    therefore runs on a small daemon thread with a one-slot queue: the fire path
+    drops the request and returns, the worker plays the sound. ctypes releases
+    the GIL for the duration, so nothing else in Python stalls either.
+    """
 
     def __init__(self, enabled: bool = SOUND_ON, volume: float = SOUND_VOLUME,
                  winsound_module=None):
         self.enabled = bool(enabled)
         self.error = None
         self.data = None
+        self.plays = 0
+        self.failures = 0
         self._winsound = winsound_module
+        self._pending = threading.Event()
+        self._stop = threading.Event()
+        self._worker = None
+        self._lock = threading.Lock()
         try:
             self.data = make_thwip(volume)
         except Exception as exc:          # a broken sound must never stop a swing
@@ -1735,21 +1749,54 @@ class SoundPlayer:
     def available(self) -> bool:
         return self._winsound is not None and self.data is not None
 
-    def play(self) -> bool:
-        if not self.enabled or not self.available:
-            return False
+    def _ensure_worker(self):
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._run, name="sound",
+                                                daemon=True)
+                self._worker.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            if not self._pending.wait(0.2):
+                continue
+            self._pending.clear()
+            self._play_once()
+
+    def _play_once(self):
+        winsound_module = self._winsound
+        if winsound_module is None or self.data is None:
+            return
         try:
-            self._winsound.PlaySound(
-                self.data, self._winsound.SND_MEMORY | self._winsound.SND_ASYNC)
-            return True
+            # blocking, and the only combination winsound actually supports
+            winsound_module.PlaySound(self.data, winsound_module.SND_MEMORY)
+            self.plays += 1
         except Exception as exc:
+            self.failures += 1
             self.error = str(exc)
-            self._winsound = None
+            if self.failures == 1:
+                # say it once, then keep trying: one bad play must not mute the tool
+                print(f"[webswing] sound failed ({exc}), will keep trying",
+                      file=sys.stderr)
+
+    def play(self) -> bool:
+        """Ask for one thwip. Returns at once and never raises."""
+        if not self.enabled or self.data is None or self._winsound is None:
             return False
+        self._ensure_worker()
+        self._pending.set()          # one slot: a newer swing replaces a queued one
+        return True
 
     def toggle(self) -> bool:
         self.enabled = not self.enabled
         return self.enabled
+
+    def stop(self):
+        self._stop.set()
+        self._pending.clear()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=0.5)
 
 
 def combo_after(previous: int, last_fire_at: float, now: float,
@@ -2252,6 +2299,8 @@ def main(argv=None) -> int:
         if watcher is not None:
             watcher.stop()
         sequencer.stop()
+        if sound is not None:
+            sound.stop()
         camera.stop()
         # let the inference thread finish the frame it is on before the model is
         # freed: closing a landmarker mid-detect aborts the whole process
