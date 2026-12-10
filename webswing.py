@@ -38,6 +38,8 @@ import numpy as np
 # CONFIG - every tunable number lives here
 # ---------------------------------------------------------------------------
 
+VERSION = "1.5"
+
 # --- camera ---
 CAMERA_INDEX = 0            # 0 = first webcam. Use --list-cameras to find another.
 FRAME_WIDTH = 640           # what the camera is asked for
@@ -59,8 +61,8 @@ KEY_JUMP = "space"
 KEY_SWING = "shift"
 KEY_SEND_MODE = "scancode"  # "scancode" (works with most games) or "vk"
 JUMP_TO_SWING_DELAY_MS = 220    # Space up -> Shift down (~7 game frames at 30 fps)
-SWING_HOLD_MS = 350             # how long Shift stays down
-TAP_HOLD_MS = 30                # how long Space stays down
+TAP_HOLD_MS = 30                # Space is one tap: down this long, then up. Never held.
+SWING_MAX_HOLD_MS = 20000       # safety cap: Shift can never stay down longer than this
 
 # --- left hand: camera look (relative mouse, off until F7) ---
 CAMERA_LOOK_ON_START = False    # off by default: the tool is exactly the swing tool
@@ -72,13 +74,17 @@ LOOK_MAX_STEP = 40              # hard cap on pixels moved in one frame
 LOOK_INVERT_X = True            # a camera image is mirrored relative to you
 LOOK_INVERT_Y = False
 LOOK_RECENTER_AFTER_S = 0.75    # hand out of view this long -> re-centre on return
+LOOK_CALIBRATE_MS = 400         # hold the look hand still this long and it becomes the neutral point
+LOOK_CALIBRATE_RADIUS = 0.035   # how still is still, as a fraction of the frame
 LOOK_YIELD_MS = 500             # hand look pauses this long after real mouse movement
 SWAP_HANDEDNESS = True          # the model's left/right labels assume a mirrored image
 
 # --- firing rules ---
 CONFIRM_FRAMES = 2          # consecutive frames that must agree before firing
 COOLDOWN_MS = 600           # minimum gap between two swings
-REARM_FRAMES = 3            # frames without the pose before it can fire again
+RELEASE_MS = 120            # pose gone this long -> let go of the swing key
+REARM_MS = 250              # pose gone this long -> the next swing is allowed
+STALE_FRAME_RELEASE_S = 0.5 # no new frame this long -> treat the pose as gone
 
 # --- gesture geometry (degrees / ratios) ---
 EXTENDED_MIN_ANGLE = 150.0  # finger counts as straight above this bend angle at the knuckle
@@ -241,62 +247,82 @@ def classify(pts: np.ndarray | None, frame_width: int = FRAME_WIDTH) -> HandVerd
 # ---------------------------------------------------------------------------
 
 class GestureStateMachine:
-    """Decides when a gesture becomes one swing.
+    """Turns a held pose into one jump-and-swing, and letting go into letting go.
 
-    Fires on the frame where CONFIRM_FRAMES consecutive frames agree, then
-    ignores everything until COOLDOWN_MS has passed *and* the pose has been
-    released for REARM_FRAMES frames. One gesture can never swing twice.
+    The pose is an engagement, not a repeated trigger. It fires once when
+    CONFIRM_FRAMES frames agree, then stays held for as long as the pose is
+    there: the swing key is his to hold, not a timer's. The pose has to be gone
+    for RELEASE_MS before the key is let go, and for REARM_MS before a new swing
+    is allowed. That hysteresis is what stops a flicker in detection from
+    cutting his swing short or starting a second one, and coming out of the pose
+    never fires by itself.
     """
 
     ARMED = "ARMED"
-    COOLDOWN = "COOLDOWN"
+    HELD = "HELD"
 
     def __init__(self, confirm_frames=CONFIRM_FRAMES, cooldown_ms=COOLDOWN_MS,
-                 rearm_frames=REARM_FRAMES):
+                 release_ms=RELEASE_MS, rearm_ms=REARM_MS):
         self.confirm_frames = max(1, int(confirm_frames))
         self.cooldown_s = max(0.0, float(cooldown_ms) / 1000.0)
-        self.rearm_frames = max(1, int(rearm_frames))
+        self.release_s = max(0.0, float(release_ms) / 1000.0)
+        self.rearm_s = max(self.release_s, float(rearm_ms) / 1000.0)
         self.state = self.ARMED
         self.confirm_count = 0
-        self.absent_count = 0
+        self.absent_since = None
+        self.ready_at = 0.0
         self.cooldown_until = 0.0
         self.last_fire_at = -1e9
+        self.held_at = 0.0
         self.fire_count = 0
 
-    def reset(self):
+    @property
+    def held(self) -> bool:
+        return self.state == self.HELD
+
+    def reset(self, now=None):
+        """Forget the pose. With `now`, a pose already in front must be re-shown."""
         self.state = self.ARMED
         self.confirm_count = 0
-        self.absent_count = 0
+        self.absent_since = None
         self.cooldown_until = 0.0
+        self.ready_at = 0.0 if now is None else now + self.rearm_s
 
     def cooldown_left(self, now: float) -> float:
         return max(0.0, self.cooldown_until - now)
 
+    def hold_for(self, now: float) -> float:
+        """How long the pose has been held, 0 when it is not."""
+        return max(0.0, now - self.held_at) if self.held else 0.0
+
     def update(self, gesture_present: bool, now: float) -> bool:
-        """Feed one frame. Returns True on the single frame that should fire."""
-        if self.state == self.COOLDOWN:
-            if gesture_present:
-                self.absent_count = 0
-            else:
-                self.absent_count += 1
-            if now >= self.cooldown_until and self.absent_count >= self.rearm_frames:
-                self.state = self.ARMED
+        """Feed one frame. Returns True on the single frame a swing starts."""
+        if gesture_present:
+            self.absent_since = None
+            if self.state == self.HELD:
                 self.confirm_count = 0
-                self.absent_count = 0
+                return False
+            if now < self.ready_at or now < self.cooldown_until:
+                self.confirm_count = 0
+                return False
+            self.confirm_count += 1
+            if self.confirm_count >= self.confirm_frames:
+                self.confirm_count = 0
+                self.state = self.HELD
+                self.held_at = now
+                self.last_fire_at = now
+                self.cooldown_until = now + self.cooldown_s
+                self.fire_count += 1
+                return True
             return False
 
-        if not gesture_present:
-            self.confirm_count = 0
-            return False
-
-        self.confirm_count += 1
-        if self.confirm_count >= self.confirm_frames:
-            self.confirm_count = 0
-            self.state = self.COOLDOWN
-            self.cooldown_until = now + self.cooldown_s
-            self.last_fire_at = now
-            self.fire_count += 1
-            return True
+        self.confirm_count = 0
+        if self.absent_since is None:
+            self.absent_since = now
+        absent_for = now - self.absent_since
+        if self.state == self.HELD and absent_for >= self.release_s:
+            self.state = self.ARMED
+            self.ready_at = self.absent_since + self.rearm_s
         return False
 
 
@@ -466,71 +492,121 @@ class WindowsInputBackend(KeyBackend, MouseBackend):
 
 
 class KeySequencer:
-    """Runs the jump-then-swing sequence on its own thread so nothing waits on it."""
+    """One jump tap, then the swing key held for as long as he holds the pose.
+
+    Space is a single tap and is always released before Shift goes down, so the
+    two keys are never down at the same time: the game sees a jump, then a held
+    swing. Shift is not on a timer. It comes up when release() is called (he let
+    go of the pose), when the tool stops, or at the safety cap. The sequence
+    runs on its own thread so nothing in the frame loop ever waits on it.
+    """
 
     def __init__(self, backend: KeyBackend, sleep_fn=time.sleep,
                  jump_key: str = KEY_JUMP, swing_key: str = KEY_SWING,
-                 delay_ms: int = JUMP_TO_SWING_DELAY_MS, hold_ms: int = SWING_HOLD_MS,
-                 tap_ms: int = TAP_HOLD_MS, send_jump: bool = SEND_JUMP):
+                 delay_ms: int = JUMP_TO_SWING_DELAY_MS, tap_ms: int = TAP_HOLD_MS,
+                 send_jump: bool = SEND_JUMP, max_hold_ms: int = SWING_MAX_HOLD_MS):
         self.backend = backend
         self._sleep = sleep_fn
         self.jump_key = jump_key
         self.swing_key = swing_key
         self.delay_s = delay_ms / 1000.0
-        self.hold_s = hold_ms / 1000.0
         self.tap_s = tap_ms / 1000.0
+        self.max_hold_s = max_hold_ms / 1000.0
         self.send_jump = send_jump
         self._lock = threading.Lock()
         self._pending = False
+        self._holding = False
+        self._release = threading.Event()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="key-sequencer", daemon=True)
         self.last_duration = 0.0
+        self.hold_total = 0.0
 
     def start(self):
         self._thread.start()
 
-    def fire(self) -> bool:
-        """Ask for one swing. Returns False if one is already waiting."""
+    @property
+    def holding(self) -> bool:
+        """True while the swing key is down because he is still holding the pose."""
         with self._lock:
-            if self._pending:
+            return self._holding
+
+    def fire(self) -> bool:
+        """Start one jump-and-hold. False if a swing is already running."""
+        with self._lock:
+            if self._pending or self._holding:
                 return False
             self._pending = True
+        self._release.clear()
         self._wake.set()
         return True
 
+    def release(self):
+        """He let go of the pose: let go of the swing key, cancel a pending press."""
+        self._release.set()
+        with self._lock:
+            holding = self._holding
+            self._holding = False
+        if holding:
+            try:
+                self.backend.release(self.swing_key)
+            except Exception:
+                pass
+
     def _wait(self, seconds: float) -> bool:
-        """Sleep, but return True the moment we are asked to stop."""
-        if self._sleep is time.sleep:
-            return self._stop.wait(seconds)
-        self._sleep(seconds)
-        return False
+        """Sleep, but return True the moment we are stopped or he lets go."""
+        if self._sleep is not time.sleep:
+            self._sleep(seconds)
+            return self._stop.is_set() or self._release.is_set()
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._stop.is_set() or self._release.is_set():
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return False
+            time.sleep(min(0.01, left))
 
     def run_sequence(self):
-        """The actual key sequence, timed by whatever sleep function was injected.
+        """Jump once, then hold the swing key until release() or stop().
 
-        Every key this method presses is released before it returns, including
-        when the tool is stopped in the middle of a swing.
+        Whatever happens in here, every key this method pressed is released
+        before it returns.
         """
         t0 = time.monotonic()
+        held_for = 0.0
         try:
             if self._stop.is_set():
                 return
             if self.send_jump:
                 self.backend.press(self.jump_key)
-                if self._wait(self.tap_s):
-                    return
-                self.backend.release(self.jump_key)
+                try:
+                    if self._wait(self.tap_s):
+                        return
+                finally:
+                    self.backend.release(self.jump_key)    # one tap, always let go
                 if self._wait(self.delay_s):
                     return
-            self.backend.press(self.swing_key)
-            if self._wait(self.hold_s):
-                return
-            self.backend.release(self.swing_key)
+            with self._lock:
+                if self._release.is_set() or self._stop.is_set():
+                    return
+                self.backend.press(self.swing_key)
+                self._holding = True
+                held_from = time.monotonic()
+            while not self._stop.is_set():
+                if self._release.wait(0.01):
+                    break
+                if self.max_hold_s and time.monotonic() - held_from >= self.max_hold_s:
+                    break
+            held_for = time.monotonic() - held_from
         finally:
+            with self._lock:
+                self._holding = False
             # belt and braces: nothing may stay down because we were interrupted
             self.backend.release_all()
             self.last_duration = time.monotonic() - t0
+            self.hold_total = held_for
 
     def _run(self):
         while not self._stop.is_set():
@@ -555,6 +631,7 @@ class KeySequencer:
 
     def stop(self):
         self._stop.set()
+        self._release.set()
         self._wake.set()
         try:
             self.backend.release_all()
@@ -845,12 +922,16 @@ def resolved_label(label: str, swap: bool = SWAP_HANDEDNESS):
     return "left" if low == "right" else "right"
 
 
-def assign_roles(hands, swap: bool = SWAP_HANDEDNESS):
+def assign_roles(hands, swap: bool = SWAP_HANDEDNESS, look_wanted: bool = False):
     """Return (swing_hand, look_hand).
 
     The hand showing the web-shooter pose is always the swing hand - that
     settles the roles without trusting the left/right label. Otherwise the
     label decides. A hand doing the pose never drives the camera.
+
+    With look_wanted and only one hand in view that is not doing the pose, that
+    hand drives the camera: his left hand on its own used to be claimed by the
+    swing role, so the camera never moved at all.
     """
     swing = None
     for hand in hands:
@@ -872,6 +953,9 @@ def assign_roles(hands, swap: bool = SWAP_HANDEDNESS):
     if look is None and candidates and len(hands) <= 2:
         # at most two hands: whatever is not the swing hand is his other hand
         look = candidates[0]
+    if look is None and look_wanted and len(hands) == 1 \
+            and not hands[0].verdict.is_web_shooter:
+        look = hands[0]
     return swing, look
 
 
@@ -887,7 +971,9 @@ class CameraLook:
                  curve=LOOK_CURVE, smoothing=LOOK_SMOOTHING, max_step=LOOK_MAX_STEP,
                  invert_x=LOOK_INVERT_X, invert_y=LOOK_INVERT_Y,
                  recenter_after=LOOK_RECENTER_AFTER_S,
-                 yield_s=LOOK_YIELD_MS / 1000.0):
+                 yield_s=LOOK_YIELD_MS / 1000.0,
+                 calibrate_ms=LOOK_CALIBRATE_MS,
+                 calibrate_radius=LOOK_CALIBRATE_RADIUS):
         self.dead_zone = float(dead_zone)
         self.max_speed = float(max_speed)
         self.curve = float(curve)
@@ -904,6 +990,11 @@ class CameraLook:
         self.lost_at = None
         self.suspended_until = 0.0
         self.moves_sent = 0
+        self.calibrate_s = float(calibrate_ms) / 1000.0
+        self.calibrate_radius = float(calibrate_radius)
+        self.calibrating = False
+        self._samples = []
+        self._calibrate_from = 0.0
 
     def enable(self, now: float, palm=None):
         self.enabled = True
@@ -912,12 +1003,40 @@ class CameraLook:
         self.last_update = now
         self.lost_at = None
         self.suspended_until = 0.0
+        self.calibrating = self.neutral is None
+        self._samples = []
+        self._calibrate_from = now
 
     def disable(self):
         self.enabled = False
         self.neutral = None
         self.ema[:] = 0.0
         self.lost_at = None
+        self.calibrating = False
+        self._samples = []
+
+    def _keep_recent_samples(self, now: float, p) -> None:
+        """Keep only samples from the last moment, close to where the hand is now."""
+        limit = max(self.calibrate_s * 2.0, 0.2)
+        kept = []
+        for when, sample in self._samples:
+            if now - when > limit:
+                continue
+            if abs(float(sample[0]) - float(p[0])) > self.calibrate_radius:
+                continue
+            if abs(float(sample[1]) - float(p[1])) > self.calibrate_radius:
+                continue
+            kept.append((when, sample))
+        self._samples = kept
+
+    def _settled(self, now: float):
+        """The average of a hand that has been still for LOOK_CALIBRATE_MS, or None."""
+        if len(self._samples) < 3:
+            return None
+        if now - self._samples[0][0] < self.calibrate_s:
+            return None
+        arr = np.array([sample for _when, sample in self._samples], dtype=float)
+        return np.mean(arr, axis=0)
 
     def suspend(self, now: float):
         """The real mouse is being used - stand down for a moment."""
@@ -937,6 +1056,10 @@ class CameraLook:
             if self.lost_at is None:
                 self.lost_at = now
             self.ema *= 0.5
+            if self.neutral is None:
+                # still calibrating and the hand went away: start over when it is back
+                self._samples = []
+                self._calibrate_from = now
             return None
 
         p = np.asarray(palm, dtype=float)
@@ -944,15 +1067,39 @@ class CameraLook:
             gone_for = now - self.lost_at
             self.lost_at = None
             if gone_for >= self.recenter_after:
-                # hand came back somewhere else - start from there, no jump
-                self.neutral = p.copy()
+                # hand came back somewhere else - settle there, then calibrate again
+                self.neutral = None
+                self.calibrating = True
+                self._samples = []
+                self._calibrate_from = now
                 self.ema[:] = 0.0
                 self.last_update = now
                 return None
 
         if self.neutral is None:
-            self.neutral = p.copy()
-            self.last_update = now
+            # Calibration: his hand sets the middle of the picture. Averaging a
+            # still hand for LOOK_CALIBRATE_MS means the neutral point is where
+            # he actually holds it, not wherever the first frame happened to
+            # catch it - that is what used to make the camera drift on its own.
+            self._samples.append((now, p.copy()))
+            if len(self._samples) > 120:
+                self._samples.pop(0)
+            self._keep_recent_samples(now, p)
+            settled = self._settled(now)
+            waited = now - self._calibrate_from
+            if settled is not None:
+                self.neutral = settled
+                self.calibrating = False
+                self._samples = []
+                self.ema[:] = 0.0
+                self.last_update = now
+            elif waited >= self.calibrate_s * 4.0:
+                # he never held still - take where the hand is now and get on with it
+                self.neutral = p.copy()
+                self.calibrating = False
+                self._samples = []
+                self.ema[:] = 0.0
+                self.last_update = now
             return None
 
         if now < self.suspended_until:
@@ -1397,6 +1544,8 @@ class SharedState:
         self.machine_state = GestureStateMachine.ARMED
         self.cooldown_left = 0.0
         self.cooldown_s = COOLDOWN_MS / 1000.0
+        self.swing_held = False
+        self.swing_hold_s = 0.0
         self.last_fire_at = -1e9
         self.combo = 0
         self.best_combo = 0
@@ -1407,7 +1556,32 @@ class SharedState:
         self.look_on = CAMERA_LOOK_ON_START
         self.look_suspended = False
         self.look_hand = False
+        self.look_calibrating = False
         self.error = None
+
+
+def step_controls(machine: GestureStateMachine, sequencer: KeySequencer,
+                  present: bool, focused: bool, now: float) -> bool:
+    """The whole key decision for one frame. Returns True on the frame that fires.
+
+    One gesture is one swing: the jump is tapped once when the pose is
+    confirmed, the swing key goes down and stays down for as long as he holds
+    the pose, and it comes up the moment the pose is gone. Nothing here is on a
+    timer, and nothing fires twice for one gesture.
+    """
+    if not focused:
+        if machine.held or machine.confirm_count:
+            machine.reset(now)
+        sequencer.release()          # never leave a key down in another window
+        return False
+
+    was_held = machine.held
+    fired = machine.update(present, now)
+    if not fired and was_held and not machine.held:
+        sequencer.release()          # he let go of the pose: let go of the swing
+    if fired:
+        sequencer.fire()
+    return fired
 
 
 def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureStateMachine,
@@ -1426,6 +1600,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
     import mediapipe as mp
 
     last_seq = -1
+    last_frame_at = time.monotonic()
     last_ts_ms = 0
     count = 0
     window_start = time.monotonic()
@@ -1444,13 +1619,21 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             break            # shutting down: the model is gone, do not touch it
         frame, seq, t_capture = camera.latest.wait_newer_than(last_seq, timeout=0.2)
         if frame is None or seq == last_seq:
+            # no new picture: the camera stalled or was unplugged. Never leave a
+            # key down on the strength of a frame we can no longer see.
+            stalled = time.monotonic()
+            if machine.held and stalled - last_frame_at > STALE_FRAME_RELEASE_S:
+                machine.reset(stalled)
+                sequencer.release()
             continue
         last_seq = seq
+        last_frame_at = time.monotonic()
         now = time.monotonic()
 
         if flags.paused:
             if not was_paused:
                 machine.reset()
+                sequencer.release()
                 look.disable()
                 look_was_on = False
                 was_paused = True
@@ -1483,7 +1666,8 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
 
         if not focused and not flags.preview_visible:
             # nothing can fire and nothing is drawn: skip the model entirely
-            machine.reset()
+            machine.reset(now)
+            sequencer.release()
             with shared.lock:
                 shared.machine_state = machine.state
                 shared.cooldown_left = 0.0
@@ -1523,7 +1707,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             verdict = classify(pts, frame_width=infer_w)
             hands.append(Hand(pts, label, verdict, palm_centre(pts, infer_w, infer_h)))
 
-        swing, look_hand = assign_roles(hands, swap_handedness)
+        swing, look_hand = assign_roles(hands, swap_handedness, look_on)
         verdict = swing.verdict if swing is not None else HandVerdict()
 
         if require_focus and verdict.is_web_shooter:
@@ -1531,16 +1715,11 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             focused = game_is_focused(keywords)
             last_focus_check = now
 
-        fired = False
-        if focused:
-            fired = machine.update(verdict.is_web_shooter, now)
-        else:
-            machine.reset()
+        fired = step_controls(machine, sequencer, verdict.is_web_shooter, focused, now)
 
         if fired:
             if fun is not None:
                 fun.on_fire(now)     # sound first: it must land with the swing
-            sequencer.fire()
             if not warned_admin:
                 warned_admin = True
                 print("[webswing] first swing sent. If nothing happened in the game, it "
@@ -1593,6 +1772,9 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             shared.machine_state = machine.state
             shared.cooldown_left = machine.cooldown_left(now2)
             shared.cooldown_s = machine.cooldown_s
+            shared.swing_held = machine.held
+            shared.swing_hold_s = machine.hold_for(now2)
+            shared.look_calibrating = look.calibrating
             shared.last_fire_at = machine.last_fire_at
             if fun is not None:
                 shared.combo = fun.combo
@@ -1639,7 +1821,8 @@ def make_window_topmost(title: str):
         pass
 
 
-def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, paused):
+def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, paused,
+                hold_s=0.0):
     """The single line of state text shown at the top of the preview."""
     if paused:
         return "PAUSED - F9 TO RESUME", (0, 165, 255)
@@ -1647,7 +1830,9 @@ def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, pa
         return "PAUSED - GAME NOT IN FRONT", (0, 165, 255)
     if (time.monotonic() - last_fire_at) * 1000.0 < FIRE_FLASH_MS:
         return "FIRE", (0, 0, 255)
-    if machine_state == GestureStateMachine.COOLDOWN:
+    if machine_state == GestureStateMachine.HELD:
+        return f"SWING HELD {hold_s:.1f}s - LET GO TO LAND", (0, 255, 0)
+    if cooldown_left > 0.0:
         return f"COOLDOWN {cooldown_left:.1f}s", (255, 160, 0)
     if verdict.is_web_shooter:
         return "WEB SHOOTER - SWINGING", (0, 255, 0)
@@ -1656,7 +1841,7 @@ def state_label(verdict, machine_state, cooldown_left, last_fire_at, focused, pa
     return "READY - NO HAND", (200, 200, 200)
 
 
-def look_label(look_on, suspended, hand_present):
+def look_label(look_on, suspended, hand_present, calibrating=False):
     """One short line describing the camera look state."""
     if not look_on:
         return "LOOK OFF (F7)", (150, 150, 150)
@@ -1664,6 +1849,8 @@ def look_label(look_on, suspended, hand_present):
         return "LOOK - YOUR MOUSE HAS IT", (0, 165, 255)
     if not hand_present:
         return "LOOK ON - NO LEFT HAND", (150, 150, 150)
+    if calibrating:
+        return "LOOK ON - HOLD YOUR LEFT HAND STILL", (0, 220, 255)
     return "LOOK ON", (0, 255, 0)
 
 
@@ -2010,7 +2197,9 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
         look_on = shared.look_on
         look_suspended = shared.look_suspended
         look_hand = shared.look_hand
+        look_calibrating = shared.look_calibrating
         cooldown_s = shared.cooldown_s
+        swing_hold_s = shared.swing_hold_s
         combo = shared.combo
         session_swings = shared.session_swings
         error = shared.error
@@ -2046,11 +2235,12 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1)
 
     label, colour = state_label(verdict, machine_state, cooldown_left, last_fire_at,
-                                focused, paused)
+                                focused, paused, swing_hold_s)
     cv2.rectangle(frame, (0, 0), (w, 46), (0, 0, 0), -1)
     cv2.putText(frame, label, (10, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.75, colour, 2)
 
-    look_text, look_colour = look_label(look_on, look_suspended, look_hand)
+    look_text, look_colour = look_label(look_on, look_suspended, look_hand,
+                                        look_calibrating)
     cv2.putText(frame, look_text, (10, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.5, look_colour, 1)
 
     if verdict.fingers:
@@ -2062,14 +2252,18 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
     if FUN:
         now = time.monotonic()
         if COOLDOWN_RING and swing_scaled is not None and verdict.is_web_shooter \
-                and machine_state == GestureStateMachine.COOLDOWN:
+                and (machine_state == GestureStateMachine.HELD or cooldown_left > 0.0):
             centre = (int(sum(swing_scaled[i][0] for i in PALM_INDICES) / len(PALM_INDICES)),
                       int(sum(swing_scaled[i][1] for i in PALM_INDICES) / len(PALM_INDICES)))
             wrist = swing_scaled[WRIST]
             span = max(math.hypot(swing_scaled[i][0] - wrist[0], swing_scaled[i][1] - wrist[1])
                        for i in PALM_INDICES[1:])
-            draw_cooldown_ring(cv2, frame, centre, int(span * 0.8),
-                               cooldown_progress(cooldown_left, cooldown_s))
+            if machine_state == GestureStateMachine.HELD:
+                draw_cooldown_ring(cv2, frame, centre, int(span * 0.8), 1.0,
+                                   (0, 220, 0))
+            else:
+                draw_cooldown_ring(cv2, frame, centre, int(span * 0.8),
+                                   cooldown_progress(cooldown_left, cooldown_s))
 
         if NOT_FOCUSED_WARNING and verdict.is_web_shooter and not focused and not paused:
             # the pose is right, the game is not in front: say why nothing happened
@@ -2267,14 +2461,15 @@ def main(argv=None) -> int:
     if args.safe:
         print("[webswing] safe mode: swing only. No hand camera look, no pointer "
               "watching, no hooks of any kind.")
+    print(f"[webswing] Web Swing {VERSION}")
     print(f"[webswing] running from {BASE_DIR}")
     print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
     keys_help = "F7 hand camera look   F8 preview on/off   F9 pause/resume   F10 quit"
     if sound is not None:      # muted or not, F6 is the key that changes it
         keys_help = "F6 sound on/off   " + keys_help
     print(f"[webswing] running.  {keys_help}")
-    print(f"[webswing] keys: jump={KEY_JUMP!r} swing={KEY_SWING!r}  "
-          f"gap={JUMP_TO_SWING_DELAY_MS} ms  hold={SWING_HOLD_MS} ms")
+    print(f"[webswing] keys: jump={KEY_JUMP!r} one tap  swing={KEY_SWING!r} held "
+          f"while you hold the pose  gap={JUMP_TO_SWING_DELAY_MS} ms")
     print(f"[webswing] hand camera look: {'on' if look_start else 'off'} "
           f"(F7 toggles it)")
     if not require_focus:

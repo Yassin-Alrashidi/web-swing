@@ -39,6 +39,12 @@ def classify_fixture(name):
     return ws.classify(fixture_points(name), frame_width=fx.__dict__[name]["width"])
 
 
+def make_look(**kw):
+    """CameraLook with calibration instant, for the tests that are not about it."""
+    kw.setdefault("calibrate_ms", 0)
+    return ws.CameraLook(**kw)
+
+
 def transform(pts, rotate_deg=0.0, scale=1.0, dx=0.0, dy=0.0, jitter=0.0, seed=0):
     """Rotate/scale/translate/jitter a landmark set about its own centroid."""
     c = pts.mean(axis=0)
@@ -208,8 +214,12 @@ class TestInvariance(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestStateMachine(unittest.TestCase):
-    def make(self):
-        return ws.GestureStateMachine(confirm_frames=2, cooldown_ms=600, rearm_frames=3)
+    """The pose is a hold, not a trigger: one swing per engagement."""
+
+    def make(self, **kw):
+        kw.setdefault("confirm_frames", 2)
+        kw.setdefault("cooldown_ms", 600)
+        return ws.GestureStateMachine(**kw)
 
     def test_single_frame_does_not_fire(self):
         m = self.make()
@@ -231,40 +241,68 @@ class TestStateMachine(unittest.TestCase):
         fires = sum(m.update(True, i * 0.033) for i in range(200))
         self.assertEqual(fires, 1)
 
-    def test_second_gesture_fires_after_cooldown_and_release(self):
+    def test_the_pose_stays_held_for_as_long_as_he_holds_it(self):
         m = self.make()
-        t, step, fires = 0.0, 0.033, []
-        for _ in range(6):
-            fires.append(m.update(True, t)); t += step
-        for _ in range(30):
-            fires.append(m.update(False, t)); t += step
-        for _ in range(6):
-            fires.append(m.update(True, t)); t += step
-        self.assertEqual(sum(fires), 2)
+        m.update(True, 0.0)
+        m.update(True, 0.033)
+        for i in range(300):                       # ten seconds of holding
+            t = 0.066 + i * 0.033
+            self.assertFalse(m.update(True, t))
+            self.assertTrue(m.held, f"let go at {t:.2f}s while the pose was there")
+        self.assertAlmostEqual(m.hold_for(0.066 + 299 * 0.033),
+                               0.066 + 299 * 0.033 - 0.033, places=6)
 
-    def test_no_fire_during_cooldown(self):
+    def test_a_dropped_frame_or_two_does_not_end_the_swing(self):
+        m = self.make()
+        m.update(True, 0.0)
+        m.update(True, 0.033)
+        m.update(False, 0.066)
+        m.update(False, 0.100)                     # 67 ms under RELEASE_MS
+        self.assertTrue(m.held, "a flicker must not cut his swing short")
+        self.assertFalse(m.update(True, 0.133))
+        self.assertEqual(m.fire_count, 1)
+
+    def test_letting_go_ends_the_hold_and_never_fires(self):
+        m = self.make()
+        m.update(True, 0.0)
+        m.update(True, 0.033)
+        fires = 0
+        for i in range(10):                        # 330 ms without the pose
+            fires += m.update(False, 0.066 + i * 0.033)
+        self.assertEqual(fires, 0)
+        self.assertFalse(m.held)
+        self.assertEqual(m.fire_count, 1)
+
+    def test_coming_back_too_soon_does_not_fire_again(self):
+        m = self.make()
+        m.update(True, 0.0)
+        m.update(True, 0.033)
+        m.update(False, 0.066)
+        m.update(False, 0.200)                     # gone 134 ms: released
+        self.assertFalse(m.held)
+        fires = sum(m.update(True, 0.233 + i * 0.033) for i in range(6))
+        self.assertEqual(fires, 0, "the hand came back inside REARM_MS")
+        self.assertEqual(m.fire_count, 1)
+
+    def test_a_real_release_then_a_new_pose_is_one_more_swing(self):
         m = self.make()
         m.update(True, 0.0)
         self.assertTrue(m.update(True, 0.033))
-        for t in (0.066, 0.100, 0.130):
-            self.assertFalse(m.update(False, t))
-        self.assertFalse(m.update(True, 0.300))
-        self.assertFalse(m.update(True, 0.330))
-        self.assertEqual(m.fire_count, 1)
+        for i in range(12):                        # 400 ms gone: a real release
+            m.update(False, 0.066 + i * 0.033)
+        self.assertFalse(m.held)
+        fires = sum(m.update(True, 0.466 + i * 0.033) for i in range(12))
+        self.assertEqual(fires, 1)
+        self.assertEqual(m.fire_count, 2)
 
-    def test_rearm_requires_the_pose_to_be_released(self):
-        m = self.make()
-        t = 0.0
-        m.update(True, t); t += 0.033
-        self.assertTrue(m.update(True, t)); t += 0.033
-        while t < 2.0:
-            self.assertFalse(m.update(True, t))
-            t += 0.033
-        self.assertEqual(m.fire_count, 1)
-        for _ in range(3):
-            m.update(False, t); t += 0.033
-        self.assertFalse(m.update(True, t)); t += 0.033
-        self.assertTrue(m.update(True, t))
+    def test_no_fire_inside_the_cooldown(self):
+        m = self.make(cooldown_ms=600)
+        m.update(True, 0.0)
+        self.assertTrue(m.update(True, 0.033))     # cooldown until 0.633
+        m.update(False, 0.066)
+        m.update(False, 0.400)                     # released, but still cooling
+        fires = sum(m.update(True, 0.433 + i * 0.033) for i in range(4))
+        self.assertEqual(fires, 0)
 
     def test_reset_clears_pending_confirm(self):
         m = self.make()
@@ -272,6 +310,14 @@ class TestStateMachine(unittest.TestCase):
         m.reset()
         self.assertFalse(m.update(True, 0.033))
         self.assertEqual(m.fire_count, 0)
+
+    def test_reset_with_a_time_makes_him_show_the_pose_again(self):
+        m = self.make()
+        m.reset(1.0)
+        fires = sum(m.update(True, 1.0 + i * 0.033) for i in range(4))
+        self.assertEqual(fires, 0)                 # not while it is still in front
+        fires = sum(m.update(True, 1.3 + i * 0.033) for i in range(4))
+        self.assertEqual(fires, 1)
 
     def test_one_frame_gap_breaks_confirmation(self):
         m = self.make()
@@ -282,54 +328,238 @@ class TestStateMachine(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# key sequence
+# key sequence: a jump tap, then Shift held for as long as he holds the pose
 # ---------------------------------------------------------------------------
 
+class KeyLog(ws.KeyBackend):
+    """What the game would see: every press and release, with a real timestamp."""
+
+    def __init__(self):
+        self.events = []
+        self._down = {}
+        self._lock = threading.Lock()
+
+    def press(self, key):
+        with self._lock:
+            self.events.append((time.monotonic(), key, "down"))
+            self._down[key] = self._down.get(key, 0) + 1
+
+    def release(self, key):
+        with self._lock:
+            self.events.append((time.monotonic(), key, "up"))
+            self._down[key] = max(0, self._down.get(key, 0) - 1)
+
+    def release_all(self):
+        with self._lock:
+            held = [k for k, n in self._down.items() if n]
+        for key in held:
+            self.release(key)
+
+    def keys_down(self):
+        with self._lock:
+            return {k for k, n in self._down.items() if n}
+
+    def sequence(self):
+        with self._lock:
+            return [(k, a) for _t, k, a in self.events]
+
+    def span(self, key, action):
+        with self._lock:
+            return [t for t, k, a in self.events if k == key and a == action]
+
+
 class TestKeySequence(unittest.TestCase):
+    """The keys themselves, on a real thread, with real time."""
+
     def make(self, **kw):
-        clock = FakeClock()
-        backend = ws.RecordingKeyBackend(clock)
-        return clock, backend, ws.KeySequencer(backend, sleep_fn=clock.sleep, **kw)
+        kw.setdefault("tap_ms", 20)
+        kw.setdefault("delay_ms", 120)
+        backend = KeyLog()
+        seq = ws.KeySequencer(backend, **kw)
+        seq.start()
+        self.addCleanup(seq.stop)
+        return backend, seq
 
-    def test_sequence_order_and_timing(self):
-        clock, backend, seq = self.make(delay_ms=220, hold_ms=350, tap_ms=30)
-        seq.run_sequence()
-        self.assertEqual([(k, a) for k, a, _ in backend.events],
-                         [("space", "down"), ("space", "up"),
-                          ("shift", "down"), ("shift", "up")])
-        t = {f"{k}-{a}": ts for k, a, ts in backend.events}
-        self.assertAlmostEqual(t["space-down"], 0.0, places=6)
-        self.assertAlmostEqual(t["space-up"], 0.030, places=6)
-        self.assertAlmostEqual(t["shift-down"], 0.250, places=6)
-        self.assertAlmostEqual(t["shift-up"], 0.600, places=6)
+    def wait_for(self, predicate, timeout=2.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
 
-    def test_shift_comes_after_the_jump(self):
-        clock, backend, seq = self.make(delay_ms=220, hold_ms=350, tap_ms=30)
-        seq.run_sequence()
-        times = {(k, a): ts for k, a, ts in backend.events}
-        gap = times[("shift", "down")] - times[("space", "up")]
-        self.assertGreaterEqual(gap, ws.JUMP_TO_SWING_DELAY_MS / 1000.0 - 1e-9)
+    def test_space_is_a_single_tap_and_is_up_before_shift_goes_down(self):
+        backend, seq = self.make()
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        self.assertEqual(backend.sequence(),
+                         [(ws.KEY_JUMP, "down"), (ws.KEY_JUMP, "up"),
+                          (ws.KEY_SWING, "down")])
+        self.assertLess(backend.span(ws.KEY_JUMP, "up")[0],
+                        backend.span(ws.KEY_SWING, "down")[0])
+
+    def test_the_two_keys_are_never_down_together(self):
+        backend, seq = self.make()
+        seq.fire()
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
+            self.assertFalse({ws.KEY_JUMP, ws.KEY_SWING} <= backend.keys_down())
+            time.sleep(0.002)
+        seq.release()
+
+    def test_shift_stays_down_for_as_long_as_he_holds_the_pose(self):
+        backend, seq = self.make()
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        time.sleep(1.0)                            # he is still holding the pose
+        self.assertEqual(backend.keys_down(), {ws.KEY_SWING},
+                         "shift came up on its own while the pose was held")
+        self.assertNotIn((ws.KEY_SWING, "up"), backend.sequence())
+
+    def test_release_lets_go_of_shift_and_does_not_tap_space_again(self):
+        backend, seq = self.make()
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        seq.release()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
+
+    def test_release_during_the_gap_cancels_the_swing_entirely(self):
+        backend, seq = self.make(tap_ms=10, delay_ms=400)
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_JUMP}
+                                      or (ws.KEY_JUMP, "up") in backend.sequence()))
+        seq.release()
+        time.sleep(0.6)
+        self.assertNotIn((ws.KEY_SWING, "down"), backend.sequence())
+        self.assertEqual(backend.keys_down(), set())
+
+    def test_fire_is_ignored_while_a_swing_is_running(self):
+        backend, seq = self.make()
+        self.assertTrue(seq.fire())
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        self.assertFalse(seq.fire())
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
+        seq.release()
 
     def test_swing_only_mode_sends_no_space(self):
-        clock, backend, seq = self.make(delay_ms=220, hold_ms=350, tap_ms=30,
-                                        send_jump=False)
-        seq.run_sequence()
-        self.assertEqual([(k, a) for k, a, _ in backend.events],
-                         [("shift", "down"), ("shift", "up")])
-        self.assertAlmostEqual(backend.events[1][2] - backend.events[0][2], 0.350,
-                               places=6)
-
-    def test_queue_holds_only_one_swing(self):
-        clock, backend, seq = self.make()
-        self.assertTrue(seq.fire())
-        self.assertFalse(seq.fire())
+        backend, seq = self.make(send_jump=False)
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        self.assertNotIn(ws.KEY_JUMP, [k for k, _ in backend.sequence()])
+        seq.release()
 
     def test_custom_keys(self):
-        clock, backend, seq = self.make(jump_key="space", swing_key="ctrl",
-                                        delay_ms=100, hold_ms=100, tap_ms=10)
-        seq.run_sequence()
-        self.assertEqual([k for k, _, _ in backend.events],
-                         ["space", "space", "ctrl", "ctrl"])
+        backend, seq = self.make(jump_key="space", swing_key="ctrl")
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {"ctrl"}))
+        seq.release()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
+
+    def test_the_safety_cap_lets_go_by_itself(self):
+        backend, seq = self.make(max_hold_ms=150)
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set(), timeout=2.0))
+
+    def test_stop_releases_a_held_swing(self):
+        backend, seq = self.make()
+        seq.fire()
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == {ws.KEY_SWING}))
+        seq.stop()
+        self.assertEqual(backend.keys_down(), set())
+
+
+# ---------------------------------------------------------------------------
+# the control decision the frame loop actually runs
+# ---------------------------------------------------------------------------
+
+class TestControls(unittest.TestCase):
+    """Drive the real frame decision with a real key sequencer on a real thread.
+
+    This is the behaviour he described, not the arguments: one tap of Space, a
+    Shift that stays down while he holds the pose, nothing repeats, and nothing
+    is left down when the pose, the focus or the tool goes away.
+    """
+
+    STEP = 0.033
+
+    def make(self, **kw):
+        kw.setdefault("tap_ms", 20)
+        kw.setdefault("delay_ms", 120)
+        backend = KeyLog()
+        seq = ws.KeySequencer(backend, **kw)
+        seq.start()
+        self.addCleanup(seq.stop)
+        machine = ws.GestureStateMachine()
+        return backend, seq, machine
+
+    def drive(self, seq, machine, seconds, present=True, focused=True):
+        fired = 0
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if ws.step_controls(machine, seq, present, focused, time.monotonic()):
+                fired += 1
+            time.sleep(self.STEP)
+        return fired
+
+    def wait_for(self, predicate, timeout=2.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def test_one_gesture_is_one_jump_and_one_held_swing(self):
+        backend, seq, machine = self.make()
+        fired = self.drive(seq, machine, 1.5)      # pose held the whole time
+        self.assertEqual(fired, 1)
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
+        self.assertEqual(backend.sequence().count((ws.KEY_SWING, "down")), 1)
+        self.assertEqual(backend.keys_down(), {ws.KEY_SWING})
+        self.assertEqual(machine.fire_count, 1)
+
+    def test_letting_go_lands_the_swing_and_nothing_fires(self):
+        backend, seq, machine = self.make()
+        self.drive(seq, machine, 0.6)
+        self.assertEqual(backend.keys_down(), {ws.KEY_SWING})
+        fired = self.drive(seq, machine, 0.6, present=False)
+        self.assertEqual(fired, 0)
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
+
+    def test_a_flicker_does_not_cut_the_swing_and_does_not_repeat_it(self):
+        backend, seq, machine = self.make()
+        self.drive(seq, machine, 0.5)
+        self.drive(seq, machine, 0.066, present=False)   # two dropped frames
+        self.assertEqual(backend.keys_down(), {ws.KEY_SWING},
+                         "a dropped frame cut the swing")
+        fired = self.drive(seq, machine, 0.6)
+        self.assertEqual(fired, 0, "the pose re-fired by itself")
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 1)
+
+    def test_losing_the_game_window_releases_the_swing(self):
+        backend, seq, machine = self.make()
+        self.drive(seq, machine, 0.5)
+        self.assertEqual(backend.keys_down(), {ws.KEY_SWING})
+        fired = self.drive(seq, machine, 0.3, focused=False)
+        self.assertEqual(fired, 0)
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()),
+                        "shift stayed down while he was in another window")
+
+    def test_two_separate_gestures_are_two_swings(self):
+        backend, seq, machine = self.make()
+        self.drive(seq, machine, 0.5)
+        self.drive(seq, machine, 0.4, present=False)
+        self.assertTrue(self.wait_for(lambda: backend.keys_down() == set()))
+        self.drive(seq, machine, 0.5)
+        self.assertEqual(backend.sequence().count((ws.KEY_JUMP, "down")), 2)
+        self.assertEqual(backend.sequence().count((ws.KEY_SWING, "down")), 2)
+        self.assertEqual(backend.sequence()[:6],
+                         [(ws.KEY_JUMP, "down"), (ws.KEY_JUMP, "up"),
+                          (ws.KEY_SWING, "down"), (ws.KEY_SWING, "up"),
+                          (ws.KEY_JUMP, "down"), (ws.KEY_JUMP, "up")])
 
 
 # ---------------------------------------------------------------------------
@@ -529,12 +759,17 @@ class TestStateLabel(unittest.TestCase):
         self.assertIn("NOT IN FRONT", label)
 
     def test_fire_flash(self):
-        label, _ = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.COOLDOWN,
+        label, _ = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.HELD,
                                   0.5, time.monotonic(), True, False)
         self.assertEqual(label, "FIRE")
 
+    def test_held_swing_says_how_long(self):
+        label, _ = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.HELD,
+                                  0.0, -1e9, True, False, 2.5)
+        self.assertIn("SWING HELD 2.5s", label)
+
     def test_cooldown(self):
-        label, _ = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.COOLDOWN,
+        label, _ = ws.state_label(ws.HandVerdict(), ws.GestureStateMachine.ARMED,
                                   0.4, -1e9, True, False)
         self.assertIn("COOLDOWN", label)
 
@@ -608,6 +843,26 @@ class TestRoles(unittest.TestCase):
         self.assertEqual(ws.assign_roles([]), (None, None))
 
 
+class TestLookHandAlone(unittest.TestCase):
+    """His left hand on its own must still turn the camera."""
+
+    def test_one_hand_not_doing_the_pose_drives_the_camera(self):
+        hand = make_hand(label="Left", is_web=False)
+        swing, look = ws.assign_roles([hand], look_wanted=True)
+        self.assertIs(look, hand)
+
+    def test_one_hand_doing_the_pose_still_swings(self):
+        hand = make_hand(label="Right", is_web=True)
+        swing, look = ws.assign_roles([hand], look_wanted=True)
+        self.assertIs(swing, hand)
+        self.assertIsNone(look, "the swing hand must never drive the camera")
+
+    def test_the_extra_role_is_only_there_when_look_is_on(self):
+        hand = make_hand(label="Left", is_web=False)
+        _swing, look = ws.assign_roles([hand], look_wanted=False)
+        self.assertIsNone(look)
+
+
 class TestPalmCentre(unittest.TestCase):
     def test_centre_is_normalised(self):
         pts = np.zeros((21, 2))
@@ -632,7 +887,7 @@ class TestPalmCentre(unittest.TestCase):
 
 class TestCameraLook(unittest.TestCase):
     def make(self, **kw):
-        look = ws.CameraLook(**kw)
+        look = make_look(**kw)
         look.enable(0.0)
         return look
 
@@ -645,7 +900,7 @@ class TestCameraLook(unittest.TestCase):
         return out
 
     def test_off_by_default(self):
-        look = ws.CameraLook()
+        look = make_look()
         self.assertIsNone(look.update((0.9, 0.5), 0.0))
 
     def test_first_palm_becomes_the_neutral_point(self):
@@ -739,6 +994,73 @@ class TestCameraLook(unittest.TestCase):
         self.assertGreater(abs(d_raw[0]), abs(d_smooth[0]))
 
 
+class TestLookCalibration(unittest.TestCase):
+    """His left hand sets the middle of the picture, and it must be a still hand."""
+
+    def test_a_still_hand_sets_the_neutral_point(self):
+        look = ws.CameraLook(calibrate_ms=400)
+        look.enable(0.0)
+        for i in range(20):
+            self.assertIsNone(look.update((0.30, 0.55), i * 0.033))
+        self.assertFalse(look.calibrating)
+        self.assertIsNotNone(look.neutral)
+        self.assertAlmostEqual(float(look.neutral[0]), 0.30, places=6)
+        self.assertAlmostEqual(float(look.neutral[1]), 0.55, places=6)
+
+    def test_the_neutral_point_is_not_where_the_first_frame_caught_it(self):
+        look = ws.CameraLook(calibrate_ms=400)
+        look.enable(0.0)
+        look.update((0.20, 0.50), 0.0)             # caught mid-move
+        for i in range(1, 20):
+            look.update((0.40, 0.50), i * 0.033)   # then held still at 0.40
+        self.assertFalse(look.calibrating)
+        self.assertAlmostEqual(float(look.neutral[0]), 0.40, places=6)
+
+    def test_nothing_moves_while_it_is_calibrating(self):
+        look = ws.CameraLook(calibrate_ms=400, smoothing=1.0)
+        look.enable(0.0)
+        for i in range(6):                          # 165 ms: still calibrating
+            self.assertTrue(look.calibrating)
+            self.assertIsNone(look.update((0.20 + 0.05 * i, 0.50), i * 0.033))
+
+    def test_a_hand_that_never_settles_is_taken_where_it_is(self):
+        look = ws.CameraLook(calibrate_ms=100)
+        look.enable(0.0)
+        for i in range(60):
+            look.update((0.10 + 0.005 * i, 0.50), i * 0.033)
+        self.assertFalse(look.calibrating, "calibration must not hang forever")
+        self.assertIsNotNone(look.neutral)
+
+    def test_hand_lost_mid_calibration_starts_over(self):
+        look = ws.CameraLook(calibrate_ms=400)
+        look.enable(0.0)
+        for i in range(10):
+            look.update((0.30, 0.50), i * 0.033)
+        self.assertIsNone(look.update(None, 0.35))
+        for i in range(20):
+            look.update((0.30, 0.50), 0.40 + i * 0.033)
+        self.assertFalse(look.calibrating)
+
+    def test_coming_back_after_a_long_absence_calibrates_again(self):
+        look = ws.CameraLook(calibrate_ms=200, recenter_after=0.5)
+        look.enable(0.0)
+        for i in range(10):
+            look.update((0.30, 0.50), i * 0.033)
+        self.assertFalse(look.calibrating)
+        look.update(None, 0.40)
+        look.update(None, 1.20)
+        look.update((0.70, 0.50), 1.30)            # came back somewhere else
+        self.assertTrue(look.calibrating)
+        for i in range(10):
+            look.update((0.70, 0.50), 1.35 + i * 0.033)
+        self.assertFalse(look.calibrating)
+        self.assertAlmostEqual(float(look.neutral[0]), 0.70, places=6)
+
+    def test_the_hud_says_what_to_do(self):
+        self.assertIn("STILL", ws.look_label(True, False, True, True)[0])
+        self.assertIn("ON", ws.look_label(True, False, True, False)[0])
+
+
 class TestLookLabel(unittest.TestCase):
     def test_states(self):
         self.assertIn("OFF", ws.look_label(False, False, True)[0])
@@ -828,7 +1150,7 @@ class TrackingKeyBackend(ws.KeyBackend):
 class TestStoppingWithKeysDown(unittest.TestCase):
     def test_swing_key_is_released_when_stopped_mid_sequence(self):
         backend = TrackingKeyBackend()
-        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=200, hold_ms=400)
+        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=200)
         seq.start()
         seq.fire()
         time.sleep(0.35)                      # shift is down by now (down at 220 ms)
@@ -839,7 +1161,7 @@ class TestStoppingWithKeysDown(unittest.TestCase):
 
     def test_nothing_is_pressed_if_stopped_before_the_swing(self):
         backend = TrackingKeyBackend()
-        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=400, hold_ms=200)
+        seq = ws.KeySequencer(backend, tap_ms=20, delay_ms=400)
         seq.start()
         seq.fire()
         time.sleep(0.10)                      # still inside the jump-to-swing gap
@@ -854,20 +1176,20 @@ class TestStoppingWithKeysDown(unittest.TestCase):
 
 class TestLookEnabling(unittest.TestCase):
     def test_hand_far_off_centre_at_enable_time_sends_nothing(self):
-        look = ws.CameraLook()
+        look = make_look()
         look.enable(0.0)
         self.assertIsNone(look.update((0.95, 0.05), 0.033))
         self.assertIsNone(look.update((0.95, 0.05), 0.066))
         self.assertEqual(look.moves_sent, 0)
 
     def test_neutral_can_be_given_at_enable_time(self):
-        look = ws.CameraLook()
+        look = make_look()
         look.enable(0.0, palm=(0.9, 0.1))
         self.assertIsNone(look.update((0.9, 0.1), 0.033))
         self.assertEqual(look.moves_sent, 0)
 
     def test_movement_after_enabling_still_works(self):
-        look = ws.CameraLook(smoothing=1.0)
+        look = make_look(smoothing=1.0)
         look.enable(0.0)
         look.update((0.95, 0.05), 0.033)
         out = None
@@ -972,7 +1294,7 @@ class TestHolderShutdown(unittest.TestCase):
         machine = ws.GestureStateMachine()
         thread = threading.Thread(
             target=ws.inference_loop,
-            args=(Camera(), DeadHolder(), machine, seq, ws.CameraLook(),
+            args=(Camera(), DeadHolder(), machine, seq, make_look(),
                   ws.RecordingMouseBackend(), None, ws.SharedState(),
                   ws.Flags(), stop),
             kwargs={"require_focus": False})
@@ -1426,7 +1748,7 @@ class TestFunDrawing(unittest.TestCase):
         self.assertNotEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
 
     def test_the_cooldown_ring_draws_a_track_and_a_fill(self):
-        cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.COOLDOWN,
+        cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.ARMED,
                                        cooldown_left=0.3))
         self.assertEqual(len(cv2.arcs), 2)
         track, fill = cv2.arcs
@@ -1437,6 +1759,12 @@ class TestFunDrawing(unittest.TestCase):
     def test_no_ring_outside_the_cooldown(self):
         cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.ARMED))
         self.assertEqual(cv2.arcs, [])
+
+    def test_the_ring_is_full_while_he_holds_the_swing(self):
+        cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.HELD))
+        self.assertEqual(len(cv2.arcs), 2)
+        track, fill = cv2.arcs
+        self.assertEqual(fill[1] - fill[0], 360)
 
     def test_the_session_count_is_always_there(self):
         cv2, _ = self.draw(shared_with(session=7))
