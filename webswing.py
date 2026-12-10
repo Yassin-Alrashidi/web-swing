@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
 import math
 import os
 import sys
 import threading
 import time
 import urllib.request
+import wave
 
 import numpy as np
 
@@ -103,9 +105,27 @@ HOTKEY_TOGGLE_PREVIEW = "f8"
 HOTKEY_TOGGLE_PAUSE = "f9"
 HOTKEY_QUIT = "f10"
 HOTKEY_TOGGLE_LOOK = "f7"
+HOTKEY_TOGGLE_SOUND = "f6"
+
+# --- the fun layer (one switch turns all of it off) ---
+FUN = True                  # False = the bare tool: no sound, no ring, no combo, no summary
+SOUND_ON = True             # a short "thwip" on every swing
+SOUND_VOLUME = 0.65         # 0.0 - 1.0, baked into the samples (winsound has no volume)
+SOUND_MS = 180              # how long the sound lasts
+SOUND_SAMPLE_RATE = 22050
+SOUND_START_HZ = 1700       # where the pitch sweep starts
+SOUND_END_HZ = 240          # and where it lands
+COOLDOWN_RING = True        # the arc that fills while the cooldown drains
+COMBO_ON = True             # swings close together build a combo
+COMBO_WINDOW_S = 3.0        # a swing this soon after the last one keeps the combo alive
+COMBO_SHOW_MS = 800         # how long the big combo number stays on screen
+COMBO_FADE_MS = 300         # the last of those milliseconds are the fade out
+NOT_FOCUSED_WARNING = True  # amber border + a line saying the game is not in front
+SESSION_SUMMARY = True      # a short Arabic summary when the tool quits
 
 # --- model ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSET_DIR = os.path.join(BASE_DIR, "assets")
 MODEL_FILENAME = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
@@ -729,14 +749,15 @@ class HotkeyListener:
 
     def __init__(self, backend: HotkeyBackend | None,
                  on_toggle_preview, on_toggle_pause, on_quit,
-                 on_toggle_look=None,
-                 keys=(HOTKEY_TOGGLE_LOOK, HOTKEY_TOGGLE_PREVIEW,
+                 on_toggle_look=None, on_toggle_sound=None,
+                 keys=(HOTKEY_TOGGLE_SOUND, HOTKEY_TOGGLE_LOOK, HOTKEY_TOGGLE_PREVIEW,
                        HOTKEY_TOGGLE_PAUSE, HOTKEY_QUIT)):
         self.backend = backend
         self.on_toggle_preview = on_toggle_preview
         self.on_toggle_pause = on_toggle_pause
         self.on_quit = on_quit
         self.on_toggle_look = on_toggle_look or (lambda: None)
+        self.on_toggle_sound = on_toggle_sound or (lambda: None)
         self.keys = keys
         self.handles = []
         self.failed = {}
@@ -747,7 +768,7 @@ class HotkeyListener:
         if self.backend is None:
             self.error = "no hotkey backend"
             return False
-        callbacks = (self.on_toggle_look, self.on_toggle_preview,
+        callbacks = (self.on_toggle_sound, self.on_toggle_look, self.on_toggle_preview,
                      self.on_toggle_pause, self.on_quit)
         try:
             for key, callback in zip(self.keys, callbacks):
@@ -1241,6 +1262,24 @@ class Camera:
             pass
 
 
+def close_model_when_idle(holder, thread, timeout: float = 2.0) -> bool:
+    """Free the hand model only once nothing can still be using it.
+
+    Closing a landmarker while a detect is in flight aborts the whole process
+    (mediapipe hits a null model and calls abort), so a thread that will not
+    stop means the model is left for the OS to reclaim at exit.
+    """
+    try:
+        if thread is not None:
+            thread.join(timeout=timeout)
+    except Exception:
+        pass
+    if thread is not None and thread.is_alive():
+        return False
+    holder.close()
+    return True
+
+
 def ensure_model(path: str = MODEL_FILENAME) -> str:
     """Return the model path, downloading it once if the bundled copy is missing."""
     if os.path.exists(path):
@@ -1357,7 +1396,11 @@ class SharedState:
         self.verdict = HandVerdict()
         self.machine_state = GestureStateMachine.ARMED
         self.cooldown_left = 0.0
+        self.cooldown_s = COOLDOWN_MS / 1000.0
         self.last_fire_at = -1e9
+        self.combo = 0
+        self.best_combo = 0
+        self.session_swings = 0
         self.focused = True
         self.infer_ms = 0.0
         self.infer_fps = 0.0
@@ -1372,7 +1415,7 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
                    watcher, shared: SharedState, flags: Flags,
                    stop: threading.Event, require_focus=True,
                    keywords=GAME_WINDOW_KEYWORDS, debug=False,
-                   infer_size=(INFER_WIDTH, INFER_HEIGHT),
+                   infer_size=(INFER_WIDTH, INFER_HEIGHT), fun=None,
                    swap_handedness=SWAP_HANDEDNESS):
     """One inference per captured frame, on the downscaled frame. Never a queue.
 
@@ -1495,6 +1538,8 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             machine.reset()
 
         if fired:
+            if fun is not None:
+                fun.on_fire(now)     # sound first: it must land with the swing
             sequencer.fire()
             if not warned_admin:
                 warned_admin = True
@@ -1538,13 +1583,23 @@ def inference_loop(camera: Camera, holder: LandmarkerHolder, machine: GestureSta
             count = 0
             window_start = now2
 
+        if fun is not None:
+            fun.tick(now2)
+
         with shared.lock:
             shared.hands = draw_hands
             shared.frame_size = (infer_w, infer_h)
             shared.verdict = verdict
             shared.machine_state = machine.state
             shared.cooldown_left = machine.cooldown_left(now2)
+            shared.cooldown_s = machine.cooldown_s
             shared.last_fire_at = machine.last_fire_at
+            if fun is not None:
+                shared.combo = fun.combo
+                shared.best_combo = fun.best_combo
+                shared.session_swings = fun.session_swings
+            else:
+                shared.session_swings = machine.fire_count
             shared.focused = focused
             shared.infer_ms = infer_ms
             shared.infer_fps = infer_fps
@@ -1612,6 +1667,252 @@ def look_label(look_on, suspended, hand_present):
     return "LOOK ON", (0, 255, 0)
 
 
+# ---------------------------------------------------------------------------
+# The fun layer: sound, combo, cooldown ring, the amber "not in front" warning
+# ---------------------------------------------------------------------------
+
+def make_thwip(volume: float = SOUND_VOLUME, ms: int = SOUND_MS,
+               sr: int = SOUND_SAMPLE_RATE, start_hz: float = SOUND_START_HZ,
+               end_hz: float = SOUND_END_HZ) -> bytes:
+    """A short web-shooter "thwip" as WAV bytes, built once at startup.
+
+    A noise burst whose top end sweeps shut, over a tone that falls fast: that is
+    the whole trick. Deterministic, so it sounds the same every run.
+    """
+    n = max(1, int(sr * max(1, ms) / 1000.0))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    frac = t / max(t[-1], 1e-9)
+    # the pitch falls fast then settles, like a web line leaving the shooter
+    hz = start_hz * (end_hz / start_hz) ** (frac ** 0.55)
+    phase = 2.0 * np.pi * np.cumsum(hz) / float(sr)
+
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0.0, 1.0, n)
+    wide = np.convolve(noise, np.ones(3) / 3.0, mode="same")      # bright air
+    tight = np.convolve(noise, np.ones(24) / 24.0, mode="same")   # dull air
+    bright = 1.0 - frac ** 0.7
+    air = wide * bright + tight * (1.0 - bright) * 1.6
+
+    envelope = np.exp(-t * (5.0 / max(1e-6, ms / 1000.0)))
+    attack = np.clip(t / 0.004, 0.0, 1.0)        # 4 ms so it never clicks
+    body = np.sin(phase) * 0.55 + air * 0.9
+    samples = body * envelope * attack
+    peak = float(np.max(np.abs(samples))) or 1.0
+    samples = samples / peak * max(0.0, min(1.0, float(volume)))
+    pcm = (samples * 32767.0).astype("<i2").tobytes()
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(int(sr))
+        wav.writeframes(pcm)
+    return buffer.getvalue()
+
+
+class SoundPlayer:
+    """Plays the cached thwip asynchronously. Never blocks, never raises into a fire."""
+
+    def __init__(self, enabled: bool = SOUND_ON, volume: float = SOUND_VOLUME,
+                 winsound_module=None):
+        self.enabled = bool(enabled)
+        self.error = None
+        self.data = None
+        self._winsound = winsound_module
+        try:
+            self.data = make_thwip(volume)
+        except Exception as exc:          # a broken sound must never stop a swing
+            self.error = str(exc)
+        if self._winsound is None:
+            try:
+                import winsound
+                self._winsound = winsound
+            except Exception as exc:
+                self.error = self.error or str(exc)
+                self._winsound = None
+
+    @property
+    def available(self) -> bool:
+        return self._winsound is not None and self.data is not None
+
+    def play(self) -> bool:
+        if not self.enabled or not self.available:
+            return False
+        try:
+            self._winsound.PlaySound(
+                self.data, self._winsound.SND_MEMORY | self._winsound.SND_ASYNC)
+            return True
+        except Exception as exc:
+            self.error = str(exc)
+            self._winsound = None
+            return False
+
+    def toggle(self) -> bool:
+        self.enabled = not self.enabled
+        return self.enabled
+
+
+def combo_after(previous: int, last_fire_at: float, now: float,
+                window: float = COMBO_WINDOW_S) -> int:
+    """How many swings in a row this swing makes."""
+    if previous <= 0 or last_fire_at <= -1e9:
+        return 1
+    if (now - last_fire_at) <= max(0.0, float(window)):
+        return int(previous) + 1
+    return 1
+
+
+def cooldown_progress(cooldown_left: float, cooldown_total: float) -> float:
+    """0.0 the moment a swing fires, 1.0 when the cooldown is over."""
+    if cooldown_total <= 0.0:
+        return 1.0
+    return max(0.0, min(1.0, 1.0 - (float(cooldown_left) / float(cooldown_total))))
+
+
+def combo_alpha(now: float, last_fire_at: float, show_ms: float = COMBO_SHOW_MS,
+                fade_ms: float = COMBO_FADE_MS) -> float:
+    """1.0 while the combo is fresh, fading to 0.0 as it drops back to the counter."""
+    age_ms = (now - last_fire_at) * 1000.0
+    if age_ms < 0.0 or age_ms >= show_ms:
+        return 0.0
+    if fade_ms <= 0.0:
+        return 1.0
+    return max(0.0, min(1.0, (show_ms - age_ms) / fade_ms))
+
+
+def arabic_duration(seconds: float) -> str:
+    """Rough playing time in Egyptian Arabic, because it is read, not parsed."""
+    total = max(0, int(round(seconds)))
+    minutes, secs = divmod(total, 60)
+    if minutes <= 0:
+        return f"{secs} ثانية"
+    if minutes == 1:
+        return f"دقيقة و{secs} ثانية"
+    if minutes == 2:
+        return f"دقيقتين و{secs} ثانية"
+    return f"{minutes} دقايق و{secs} ثانية"
+
+
+def summary_lines(swings: int, best_combo: int, seconds: float) -> list[str]:
+    """The two lines printed when the tool stops. Arabic first, English as a fallback."""
+    played = arabic_duration(seconds)
+    minutes, secs = divmod(max(0, int(round(seconds))), 60)
+    return [
+        f"قفلت بعد {int(swings)} سوينج، أحسن كومبو {int(best_combo)}، ولعبت {played}.",
+        f"session: {int(swings)} swing(s), best combo {int(best_combo)}, {minutes}m {secs}s",
+    ]
+
+
+class FunState:
+    """Sound, combo and session bookkeeping: one call per fire, one per frame."""
+
+    def __init__(self, sound=None, combo_on: bool = COMBO_ON,
+                 window: float = COMBO_WINDOW_S):
+        self.sound = sound
+        self.combo_on = bool(combo_on)
+        self.window = float(window)
+        self.combo = 0
+        self.best_combo = 0
+        self.session_swings = 0
+        self.last_fire_at = -1e9
+
+    def on_fire(self, now: float) -> int:
+        """A swing just happened: sound, session count, combo."""
+        if self.sound is not None:
+            self.sound.play()
+        self.session_swings += 1
+        if self.combo_on:
+            self.combo = combo_after(self.combo, self.last_fire_at, now, self.window)
+            self.best_combo = max(self.best_combo, self.combo)
+        self.last_fire_at = now
+        return self.combo
+
+    def tick(self, now: float) -> None:
+        """Once per frame: drop the combo when the gap gets too long."""
+        if self.combo_on and self.combo and (now - self.last_fire_at) > self.window:
+            self.combo = 0
+
+
+_OVERLAY_CACHE = {}
+
+
+def load_overlay(name: str, folder: str | None = None, imread=None):
+    """Load a shipped RGBA overlay once. Missing file = no overlay, never an error."""
+    folder = ASSET_DIR if folder is None else folder
+    path = os.path.join(folder, f"{name}.png")
+    if path in _OVERLAY_CACHE:
+        return _OVERLAY_CACHE[path]
+    data = None
+    try:
+        if imread is None:
+            import cv2
+            imread = cv2.imread
+        loaded = imread(path, -1)
+        if loaded is not None and loaded.ndim == 3 and loaded.shape[2] == 4:
+            data = loaded
+    except Exception:
+        data = None
+    _OVERLAY_CACHE[path] = data
+    return data
+
+
+def blit_rgba(frame, overlay, x: int, y: int, alpha: float = 1.0):
+    """Paste an RGBA image onto a BGR frame, honouring its alpha and a fade."""
+    if overlay is None or frame is None:
+        return frame
+    fade = max(0.0, min(1.0, float(alpha)))
+    if fade <= 0.0:
+        return frame
+    fh, fw = frame.shape[:2]
+    oh, ow = overlay.shape[:2]
+    x, y = int(x), int(y)
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(fw, x + ow), min(fh, y + oh)
+    if x1 <= x0 or y1 <= y0:
+        return frame
+    patch = overlay[y0 - y:y1 - y, x0 - x:x1 - x]
+    a = (patch[:, :, 3].astype(np.float32) / 255.0 * fade)[:, :, None]
+    region = frame[y0:y1, x0:x1].astype(np.float32)
+    frame[y0:y1, x0:x1] = (patch[:, :, :3].astype(np.float32) * a
+                           + region * (1.0 - a)).astype(frame.dtype)
+    return frame
+
+
+def draw_cooldown_ring(cv2, frame, centre, radius: int, progress: float,
+                       colour=(0, 170, 255)):
+    """A thin arc that fills as the cooldown drains: the rhythm, made visible."""
+    radius = max(10, int(radius))
+    cv2.ellipse(frame, centre, (radius, radius), 0, 0, 360, (80, 80, 80), 1)
+    sweep = int(round(360.0 * max(0.0, min(1.0, progress))))
+    if sweep > 0:
+        cv2.ellipse(frame, centre, (radius, radius), 0, -90, -90 + sweep, colour, 3)
+
+
+def draw_score(cv2, frame, width: int, session: int, combo: int, alpha: float,
+               combo_label=None):
+    """Small session count in the corner, big combo number while it is fresh."""
+    text = f"{int(session):03d}"
+    (tw, _th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_PLAIN, 1.0, 1)
+    org = (width - tw - 12, 20)
+    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_PLAIN, 1.0, (0, 0, 0), 3)
+    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_PLAIN, 1.0, (205, 205, 205), 1)
+    if alpha <= 0.0 or combo < 2:
+        return
+    big = f"x{int(combo)}"
+    scale = 2.0
+    (bw, bh), _ = cv2.getTextSize(big, cv2.FONT_HERSHEY_DUPLEX, scale, 3)
+    x = width - bw - 16
+    y = 44 + bh
+    colour = (int(60 * (0.4 + 0.6 * alpha)), int(235 * (0.4 + 0.6 * alpha)),
+              int(255 * (0.4 + 0.6 * alpha)))
+    # a dark edge under the number so it reads over the picture, not just over black
+    cv2.putText(frame, big, (x, y), cv2.FONT_HERSHEY_DUPLEX, scale, (0, 0, 0), 6)
+    cv2.putText(frame, big, (x, y), cv2.FONT_HERSHEY_DUPLEX, scale, colour, 3)
+    if combo_label is not None:
+        blit_rgba(frame, combo_label, x - combo_label.shape[1] - 8,
+                  y - combo_label.shape[0] - 2, alpha)
+
+
 def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: bool):
     with shared.lock:
         hands = list(shared.hands)
@@ -1626,6 +1927,9 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
         look_on = shared.look_on
         look_suspended = shared.look_suspended
         look_hand = shared.look_hand
+        cooldown_s = shared.cooldown_s
+        combo = shared.combo
+        session_swings = shared.session_swings
         error = shared.error
 
     if MIRROR_PREVIEW:
@@ -1633,6 +1937,7 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
     h, w = frame.shape[:2]
     sx, sy = w / float(infer_size[0]), h / float(infer_size[1])
 
+    swing_scaled = None
     if DRAW_LANDMARKS:
         for points, label, role, is_web in hands:
             if role == Role.SWING:
@@ -1649,6 +1954,8 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
                 scaled.append((int(px), int(py)))
             for a, b in HAND_EDGES:
                 cv2.line(frame, scaled[a], scaled[b], colour, 2)
+            if role == Role.SWING:
+                swing_scaled = scaled
             for p in scaled:
                 cv2.circle(frame, p, 3, (255, 255, 255), -1)
             name = f"{label or '?'} {role}"
@@ -1668,6 +1975,29 @@ def draw_overlay(cv2, frame, shared: SharedState, camera_fps: float, paused: boo
                         for n in FINGER_ORDER)
         cv2.putText(frame, txt, (10, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     (220, 220, 220), 1)
+
+    if FUN:
+        now = time.monotonic()
+        if COOLDOWN_RING and swing_scaled is not None and verdict.is_web_shooter \
+                and machine_state == GestureStateMachine.COOLDOWN:
+            centre = (int(sum(swing_scaled[i][0] for i in PALM_INDICES) / len(PALM_INDICES)),
+                      int(sum(swing_scaled[i][1] for i in PALM_INDICES) / len(PALM_INDICES)))
+            wrist = swing_scaled[WRIST]
+            span = max(math.hypot(swing_scaled[i][0] - wrist[0], swing_scaled[i][1] - wrist[1])
+                       for i in PALM_INDICES[1:])
+            draw_cooldown_ring(cv2, frame, centre, int(span * 0.8),
+                               cooldown_progress(cooldown_left, cooldown_s))
+
+        if NOT_FOCUSED_WARNING and verdict.is_web_shooter and not focused and not paused:
+            # the pose is right, the game is not in front: say why nothing happened
+            cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (0, 165, 255), 3)
+            warning = load_overlay("not_in_front")
+            if warning is not None:
+                blit_rgba(frame, warning, (w - warning.shape[1]) // 2, h - 56, 1.0)
+
+        if COMBO_ON or session_swings:
+            draw_score(cv2, frame, w, session_swings, combo,
+                       combo_alpha(now, last_fire_at), load_overlay("combo"))
 
     stats = f"cam {camera_fps:.0f}fps  ai {infer_fps:.0f}fps  {infer_ms:.1f}ms"
     cv2.putText(frame, stats, (10, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160, 160, 160), 1)
@@ -1737,6 +2067,20 @@ def main(argv=None) -> int:
         flags.set_preview(True)
     stop = threading.Event()
 
+    started_at = time.monotonic()
+
+    # the fun layer: one switch, built once, never in the input path
+    sound = None
+    fun = None
+    if FUN:
+        if SOUND_ON:
+            sound = SoundPlayer()
+            if sound.available:
+                print(f"[webswing] sound on: {SOUND_MS} ms thwip, F6 mutes it")
+            else:
+                print(f"[webswing] sound off ({sound.error})", file=sys.stderr)
+        fun = FunState(sound)
+
     look_start = CAMERA_LOOK_ON_START and not args.safe
     try:
         model_path = ensure_model()
@@ -1775,7 +2119,7 @@ def main(argv=None) -> int:
         args=(camera, holder, machine, sequencer, look, backend, watcher, shared,
               flags, stop),
         kwargs={"require_focus": require_focus, "keywords": keywords,
-                "debug": args.debug},
+                "debug": args.debug, "fun": fun},
         name="inference", daemon=True)
     infer.start()
 
@@ -1809,11 +2153,20 @@ def main(argv=None) -> int:
             on = flags.toggle_look()
             holder.request(2 if on else 1)
 
+        def toggle_sound():
+            # hotkey thread: flip one bool, nothing else
+            if sound is None:
+                print("[webswing] no sound in this build", flush=True)
+                return
+            on = sound.toggle()
+            print(f"[webswing] sound {'on' if on else 'muted'}", flush=True)
+
         hotkeys = HotkeyListener(WindowsHotkeyBackend(),
                                  on_toggle_preview=flags.toggle_preview,
                                  on_toggle_pause=flags.toggle_pause,
                                  on_quit=flags.request_quit,
-                                 on_toggle_look=toggle_look)
+                                 on_toggle_look=toggle_look,
+                                 on_toggle_sound=toggle_sound)
     except Exception as exc:
         print(f"[webswing] hotkeys unavailable ({exc}). F7/F8/F9/F10 will not work.",
               file=sys.stderr)
@@ -1835,8 +2188,10 @@ def main(argv=None) -> int:
         print("[webswing] safe mode: swing only. No hand camera look, no pointer "
               "watching, no hooks of any kind.")
     print(f"[webswing] camera {args.camera} open via {camera.backend_used}")
-    print("[webswing] running.  F7 hand camera look   F8 preview on/off   "
-          "F9 pause/resume   F10 quit")
+    keys_help = "F7 hand camera look   F8 preview on/off   F9 pause/resume   F10 quit"
+    if sound is not None:
+        keys_help = "F6 sound on/off   " + keys_help
+    print(f"[webswing] running.  {keys_help}")
     print(f"[webswing] keys: jump={KEY_JUMP!r} swing={KEY_SWING!r}  "
           f"gap={JUMP_TO_SWING_DELAY_MS} ms  hold={SWING_HOLD_MS} ms")
     print(f"[webswing] hand camera look: {'on' if look_start else 'off'} "
@@ -1900,11 +2255,8 @@ def main(argv=None) -> int:
         camera.stop()
         # let the inference thread finish the frame it is on before the model is
         # freed: closing a landmarker mid-detect aborts the whole process
-        try:
-            infer.join(timeout=2.0)
-        except Exception:
-            pass
-        holder.close()
+        # only free the model once the inference thread is really gone
+        close_model_when_idle(holder, infer, timeout=2.0)
         try:
             if visible_now:
                 cv2.destroyWindow(window)
@@ -1912,6 +2264,10 @@ def main(argv=None) -> int:
         except Exception:
             pass
         print(f"[webswing] stopped after {machine.fire_count} swing(s).")
+        if FUN and SESSION_SUMMARY and fun is not None:
+            for line in summary_lines(fun.session_swings or machine.fire_count,
+                                      fun.best_combo, time.monotonic() - started_at):
+                print(line)
     return 0
 
 

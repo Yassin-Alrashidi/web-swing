@@ -370,13 +370,15 @@ class TestHotkeys(unittest.TestCase):
             on_toggle_preview=lambda: calls.append("preview"),
             on_toggle_pause=lambda: calls.append("pause"),
             on_quit=lambda: calls.append("quit"),
-            on_toggle_look=lambda: calls.append("look"))
+            on_toggle_look=lambda: calls.append("look"),
+            on_toggle_sound=lambda: calls.append("sound"))
         return backend, listener, calls
 
-    def test_binds_the_four_keys(self):
+    def test_binds_the_five_keys(self):
         backend, listener, _ = self.make()
         self.assertTrue(listener.start())
-        self.assertEqual([k for k, _ in backend.added], ["f7", "f8", "f9", "f10"])
+        self.assertEqual([k for k, _ in backend.added],
+                         ["f6", "f7", "f8", "f9", "f10"])
         self.assertTrue(backend.started)
 
     def test_each_key_calls_its_own_action(self):
@@ -384,13 +386,13 @@ class TestHotkeys(unittest.TestCase):
         listener.start()
         for _, callback in backend.added:
             callback()
-        self.assertEqual(calls, ["look", "preview", "pause", "quit"])
+        self.assertEqual(calls, ["sound", "look", "preview", "pause", "quit"])
 
     def test_stop_releases_everything(self):
         backend, listener, _ = self.make()
         listener.start()
         listener.stop()
-        self.assertEqual(len(backend.removed), 4)
+        self.assertEqual(len(backend.removed), 5)
         self.assertTrue(backend.stopped)
         self.assertFalse(listener.available)
 
@@ -420,6 +422,12 @@ class TestHotkeys(unittest.TestCase):
         listener = ws.HotkeyListener(None, lambda: None, lambda: None, lambda: None,
                                      lambda: None)
         self.assertFalse(listener.start())
+
+    def test_the_sound_key_is_optional(self):
+        backend = FakeHotkeyBackend()
+        listener = ws.HotkeyListener(backend, lambda: None, lambda: None, lambda: None)
+        self.assertTrue(listener.start())
+        backend.added[0][1]()      # f6 with no callback must not raise
 
     def test_look_callback_is_optional(self):
         backend = FakeHotkeyBackend()
@@ -989,6 +997,430 @@ class TestArguments(unittest.TestCase):
         self.assertTrue(args.no_preview)
         self.assertTrue(args.debug)
         self.assertTrue(args.no_focus_check)
+
+
+# ---------------------------------------------------------------------------
+# the fun layer: sound, combo, ring, warnings, summary
+# ---------------------------------------------------------------------------
+
+class FakeWinSound:
+    SND_MEMORY = 0x0004
+    SND_ASYNC = 0x0001
+
+    def __init__(self, explode=False):
+        self.calls = []
+        self.explode = explode
+
+    def PlaySound(self, data, flags):
+        if self.explode:
+            raise RuntimeError("no audio device")
+        self.calls.append((data, flags))
+
+
+class TestThwip(unittest.TestCase):
+    def test_it_is_a_real_wav(self):
+        data = ws.make_thwip()
+        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(data[8:12], b"WAVE")
+        frames = int(ws.SOUND_SAMPLE_RATE * ws.SOUND_MS / 1000.0)
+        self.assertEqual(len(data), 44 + frames * 2)
+
+    def test_it_makes_sound_and_does_not_clip(self):
+        samples = np.frombuffer(ws.make_thwip() [44:], dtype="<i2")
+        peak = int(np.max(np.abs(samples)))
+        self.assertGreater(peak, 1000)
+        self.assertLessEqual(peak, 32767)
+
+    def test_the_same_every_run(self):
+        self.assertEqual(ws.make_thwip(), ws.make_thwip())
+
+    def test_volume_scales_the_samples(self):
+        loud = np.frombuffer(ws.make_thwip(volume=1.0)[44:], dtype="<i2")
+        quiet = np.frombuffer(ws.make_thwip(volume=0.25)[44:], dtype="<i2")
+        self.assertGreater(int(np.max(np.abs(loud))), int(np.max(np.abs(quiet))) * 2)
+
+    def test_the_energy_falls_away(self):
+        samples = np.abs(np.frombuffer(ws.make_thwip()[44:], dtype="<i2").astype(float))
+        head = samples[: len(samples) // 5].mean()
+        tail = samples[-len(samples) // 5:].mean()
+        self.assertGreater(head, tail * 2)
+
+
+class TestSoundPlayer(unittest.TestCase):
+    def test_play_uses_memory_and_async(self):
+        fake = FakeWinSound()
+        player = ws.SoundPlayer(winsound_module=fake)
+        self.assertTrue(player.available)
+        self.assertTrue(player.play())
+        self.assertEqual(len(fake.calls), 1)
+        data, flags = fake.calls[0]
+        self.assertEqual(flags, fake.SND_MEMORY | fake.SND_ASYNC)
+        self.assertEqual(data[:4], b"RIFF")
+
+    def test_muted_means_no_call(self):
+        fake = FakeWinSound()
+        player = ws.SoundPlayer(winsound_module=fake)
+        self.assertFalse(player.toggle())
+        self.assertFalse(player.play())
+        self.assertEqual(fake.calls, [])
+        self.assertTrue(player.toggle())
+        self.assertTrue(player.play())
+
+    def test_a_broken_audio_device_is_swallowed(self):
+        player = ws.SoundPlayer(winsound_module=FakeWinSound(explode=True))
+        self.assertFalse(player.play())
+        self.assertIn("no audio device", player.error)
+        self.assertFalse(player.available)
+
+    def test_no_winsound_module_is_not_fatal(self):
+        player = ws.SoundPlayer(winsound_module=None)
+        if sys.platform == "win32":
+            self.skipTest("this box has winsound")
+        self.assertFalse(player.available)
+        self.assertFalse(player.play())
+
+
+class TestCombo(unittest.TestCase):
+    def test_first_swing_is_one(self):
+        self.assertEqual(ws.combo_after(0, -1e9, 10.0), 1)
+
+    def test_a_quick_swing_extends_it(self):
+        self.assertEqual(ws.combo_after(1, 10.0, 11.0), 2)
+
+    def test_a_slow_swing_starts_over(self):
+        self.assertEqual(ws.combo_after(4, 10.0, 10.0 + ws.COMBO_WINDOW_S + 0.1), 1)
+
+    def test_exactly_at_the_window_still_counts(self):
+        self.assertEqual(ws.combo_after(2, 10.0, 10.0 + ws.COMBO_WINDOW_S), 3)
+
+    def test_alpha_is_full_then_fades_then_goes(self):
+        self.assertEqual(ws.combo_alpha(0.0, 0.0), 1.0)
+        self.assertAlmostEqual(ws.combo_alpha(0.7, 0.0), 1.0 / 3.0, places=3)
+        self.assertEqual(ws.combo_alpha(0.9, 0.0), 0.0)
+        self.assertEqual(ws.combo_alpha(-1.0, 0.0), 0.0)
+
+    def test_state_counts_and_keeps_the_best(self):
+        fake = FakeWinSound()
+        fun = ws.FunState(ws.SoundPlayer(winsound_module=fake))
+        for now in (10.0, 11.0, 12.0, 20.0):
+            fun.on_fire(now)
+        self.assertEqual(fun.session_swings, 4)
+        self.assertEqual(fun.best_combo, 3)
+        self.assertEqual(fun.combo, 1)
+        self.assertEqual(len(fake.calls), 4)
+
+    def test_tick_expires_a_stale_combo(self):
+        fun = ws.FunState(None)
+        fun.on_fire(10.0)
+        fun.on_fire(11.0)
+        self.assertEqual(fun.combo, 2)
+        fun.tick(11.0 + ws.COMBO_WINDOW_S + 0.2)
+        self.assertEqual(fun.combo, 0)
+        self.assertEqual(fun.best_combo, 2)
+
+    def test_no_sound_is_fine(self):
+        fun = ws.FunState(None)
+        self.assertEqual(fun.on_fire(1.0), 1)
+
+    def test_combo_can_be_off(self):
+        fun = ws.FunState(None, combo_on=False)
+        fun.on_fire(1.0)
+        fun.on_fire(2.0)
+        self.assertEqual(fun.combo, 0)
+        self.assertEqual(fun.session_swings, 2)
+
+
+class TestCooldownProgress(unittest.TestCase):
+    def test_just_fired_is_zero(self):
+        self.assertEqual(ws.cooldown_progress(0.6, 0.6), 0.0)
+
+    def test_half_way(self):
+        self.assertAlmostEqual(ws.cooldown_progress(0.3, 0.6), 0.5)
+
+    def test_drained_is_one(self):
+        self.assertEqual(ws.cooldown_progress(0.0, 0.6), 1.0)
+
+    def test_nonsense_is_clamped(self):
+        self.assertEqual(ws.cooldown_progress(-1.0, 0.6), 1.0)
+        self.assertEqual(ws.cooldown_progress(9.0, 0.6), 0.0)
+        self.assertEqual(ws.cooldown_progress(0.1, 0.0), 1.0)
+
+
+class TestSummary(unittest.TestCase):
+    def test_the_two_lines_carry_the_numbers(self):
+        arabic, english = ws.summary_lines(12, 4, 95)
+        self.assertIn("12", arabic)
+        self.assertIn("4", arabic)
+        self.assertIn("12", english)
+        self.assertIn("1m 35s", english)
+
+    def test_no_em_dash(self):
+        for line in ws.summary_lines(3, 1, 5):
+            self.assertNotIn("\u2014", line)
+
+    def test_durations(self):
+        self.assertEqual(ws.arabic_duration(30), "30 ثانية")
+        self.assertEqual(ws.arabic_duration(60), "دقيقة و0 ثانية")
+        self.assertEqual(ws.arabic_duration(120), "دقيقتين و0 ثانية")
+        self.assertEqual(ws.arabic_duration(185), "3 دقايق و5 ثانية")
+
+
+class TestBlit(unittest.TestCase):
+    def test_alpha_pastes_the_colour(self):
+        frame = np.zeros((20, 20, 3), np.uint8)
+        overlay = np.zeros((4, 4, 4), np.uint8)
+        overlay[:, :, 0] = 255        # blue in BGR
+        overlay[:, :, 3] = 255
+        ws.blit_rgba(frame, overlay, 2, 3)
+        self.assertEqual(tuple(frame[3, 2]), (255, 0, 0))
+
+    def test_a_fade_is_partial(self):
+        frame = np.zeros((20, 20, 3), np.uint8)
+        overlay = np.zeros((4, 4, 4), np.uint8)
+        overlay[:, :, 0] = 200
+        overlay[:, :, 3] = 255
+        ws.blit_rgba(frame, overlay, 0, 0, alpha=0.5)
+        self.assertTrue(90 < int(frame[0, 0][0]) < 110)
+
+    def test_alpha_zero_changes_nothing(self):
+        frame = np.zeros((10, 10, 3), np.uint8)
+        overlay = np.full((4, 4, 4), 255, np.uint8)
+        ws.blit_rgba(frame, overlay, 0, 0, alpha=0.0)
+        self.assertEqual(int(frame.sum()), 0)
+
+    def test_off_the_edge_is_clipped_not_a_crash(self):
+        frame = np.zeros((10, 10, 3), np.uint8)
+        overlay = np.full((6, 6, 4), 255, np.uint8)
+        ws.blit_rgba(frame, overlay, 8, 8)
+        ws.blit_rgba(frame, overlay, -5, -5)
+        ws.blit_rgba(frame, overlay, 40, 40)
+        self.assertTrue(True)
+
+    def test_no_overlay_is_a_no_op(self):
+        frame = np.zeros((10, 10, 3), np.uint8)
+        ws.blit_rgba(frame, None, 0, 0)
+
+
+class FakeDrawCv2:
+    FONT_HERSHEY_SIMPLEX = 0
+    FONT_HERSHEY_PLAIN = 1
+    FONT_HERSHEY_DUPLEX = 2
+    IMREAD_UNCHANGED = -1
+
+    def __init__(self, overlay=None):
+        self.texts = []
+        self.arcs = []
+        self.rects = []
+        self.overlay = overlay
+
+    def flip(self, frame, code):
+        return frame[:, ::-1].copy()
+
+    def line(self, *a, **k):
+        pass
+
+    def circle(self, *a, **k):
+        pass
+
+    def putText(self, frame, text, org, font, scale, colour, thickness=1):
+        self.texts.append(text)
+
+    def rectangle(self, frame, p1, p2, colour, thickness=1):
+        self.rects.append((p1, p2, tuple(colour), thickness))
+        x1, y1 = max(0, p1[0]), max(0, p1[1])
+        x2, y2 = min(frame.shape[1] - 1, p2[0]), min(frame.shape[0] - 1, p2[1])
+        if thickness < 0:
+            frame[y1:y2 + 1, x1:x2 + 1] = colour
+            return
+        for i in range(max(1, thickness)):
+            frame[min(y1 + i, y2), x1:x2 + 1] = colour
+            frame[max(y2 - i, y1), x1:x2 + 1] = colour
+            frame[y1:y2 + 1, min(x1 + i, x2)] = colour
+            frame[y1:y2 + 1, max(x2 - i, x1)] = colour
+
+    def getTextSize(self, text, font, scale, thickness=1):
+        return (len(text) * 9, 14), 4
+
+    def ellipse(self, frame, centre, axes, angle, start, end, colour, thickness=1):
+        self.arcs.append((start, end, thickness))
+
+    def imread(self, path, flag):
+        return self.overlay
+
+
+def hand_points(cx=320.0, cy=240.0, size=90.0):
+    pts = np.zeros((21, 2))
+    pts[0] = (cx, cy + size * 0.5)
+    for i, (mx, my) in zip((5, 9, 13, 17),
+                           ((-0.4, 0.0), (-0.13, -0.1), (0.13, -0.1), (0.4, 0.0))):
+        pts[i] = (cx + mx * size, cy + my * size)
+    for base, tip in ((5, 8), (9, 12), (13, 16), (17, 20)):
+        pts[base + 1] = pts[base] + (0, -size * 0.25)
+        pts[tip] = pts[base] + (0, -size * 0.5)
+    return pts
+
+
+def shared_with(pose=True, focused=True, state=ws.GestureStateMachine.ARMED,
+                cooldown_left=0.0, combo=0, session=0, last_fire_at=-1e9):
+    shared = ws.SharedState()
+    shared.frame_size = (320, 240)
+    shared.hands = [(hand_points(), "Right", ws.Role.SWING, pose)]
+    shared.verdict = ws.HandVerdict(hand_present=True, is_web_shooter=pose,
+                                    palm_px=90.0)
+    shared.focused = focused
+    shared.machine_state = state
+    shared.cooldown_left = cooldown_left
+    shared.combo = combo
+    shared.session_swings = session
+    shared.last_fire_at = last_fire_at
+    return shared
+
+
+class TestFunDrawing(unittest.TestCase):
+    def setUp(self):
+        ws._OVERLAY_CACHE.clear()
+
+    def tearDown(self):
+        ws._OVERLAY_CACHE.clear()
+
+    def draw(self, shared, cv2=None, paused=False):
+        cv2 = cv2 or FakeDrawCv2()
+        frame = np.zeros((480, 640, 3), np.uint8)
+        return cv2, ws.draw_overlay(cv2, frame, shared, 30.0, paused)
+
+    def test_the_amber_border_appears_when_the_game_is_not_in_front(self):
+        cv2, frame = self.draw(shared_with(pose=True, focused=False))
+        self.assertEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
+
+    def test_no_border_when_the_game_is_in_front(self):
+        cv2, frame = self.draw(shared_with(pose=True, focused=True))
+        self.assertNotEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
+
+    def test_no_border_without_the_pose(self):
+        cv2, frame = self.draw(shared_with(pose=False, focused=False))
+        self.assertNotEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
+
+    def test_the_cooldown_ring_draws_a_track_and_a_fill(self):
+        cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.COOLDOWN,
+                                       cooldown_left=0.3))
+        self.assertEqual(len(cv2.arcs), 2)
+        track, fill = cv2.arcs
+        self.assertEqual(track[2], 1)
+        self.assertEqual(fill[2], 3)
+        self.assertGreater(fill[1], fill[0])
+
+    def test_no_ring_outside_the_cooldown(self):
+        cv2, _ = self.draw(shared_with(state=ws.GestureStateMachine.ARMED))
+        self.assertEqual(cv2.arcs, [])
+
+    def test_the_session_count_is_always_there(self):
+        cv2, _ = self.draw(shared_with(session=7))
+        self.assertIn("007", cv2.texts)
+
+    def test_the_big_combo_shows_while_it_is_fresh(self):
+        cv2, _ = self.draw(shared_with(combo=5, session=5, last_fire_at=time.monotonic()))
+        self.assertIn("x5", cv2.texts)
+
+    def test_the_big_combo_goes_when_it_is_old(self):
+        cv2, _ = self.draw(shared_with(combo=5, session=5,
+                                       last_fire_at=time.monotonic() - 5.0))
+        self.assertNotIn("x5", cv2.texts)
+
+    def test_a_single_swing_is_not_a_combo(self):
+        cv2, _ = self.draw(shared_with(combo=1, session=1, last_fire_at=time.monotonic()))
+        self.assertNotIn("x1", cv2.texts)
+
+    def test_missing_assets_do_not_break_the_preview(self):
+        old = ws.ASSET_DIR
+        ws.ASSET_DIR = "/nonexistent-assets"
+        ws._OVERLAY_CACHE.clear()
+        try:
+            cv2, frame = self.draw(shared_with(pose=True, focused=False))
+            self.assertEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
+        finally:
+            ws.ASSET_DIR = old
+            ws._OVERLAY_CACHE.clear()
+
+    def test_the_whole_layer_can_be_switched_off(self):
+        old = ws.FUN
+        ws.FUN = False
+        try:
+            cv2, frame = self.draw(shared_with(pose=True, focused=False, session=9,
+                                               combo=4, last_fire_at=time.monotonic()))
+            self.assertEqual(cv2.arcs, [])
+            self.assertNotIn("x4", cv2.texts)
+            self.assertNotIn("009", cv2.texts)
+            self.assertNotEqual(tuple(int(v) for v in frame[0, 0]), (0, 165, 255))
+        finally:
+            ws.FUN = old
+
+    def test_the_shipped_overlays_load(self):
+        from PIL import Image
+        for name in ("not_in_front", "combo"):
+            path = os.path.join(ws.ASSET_DIR, f"{name}.png")
+            self.assertTrue(os.path.exists(path), f"{name}.png is missing")
+            image = Image.open(path)
+            self.assertEqual(image.mode, "RGBA")
+            self.assertGreater(image.width, 20)
+            self.assertGreater(image.height, 10)
+
+    def test_the_overlay_loader_uses_imread_and_caches(self):
+        frame = np.zeros((6, 6, 4), np.uint8)
+        calls = []
+        def imread(path, flag):
+            calls.append(path)
+            return frame
+        ws._OVERLAY_CACHE.clear()
+        first = ws.load_overlay("combo", imread=imread)
+        second = ws.load_overlay("combo", imread=imread)
+        self.assertIs(first, frame)
+        self.assertIs(second, frame)
+        self.assertEqual(len(calls), 1, "an overlay should be read once")
+
+
+class TestCloseModelWhenIdle(unittest.TestCase):
+    class FakeHolder:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeThread:
+        def __init__(self, alive):
+            self.alive = alive
+            self.joined = None
+
+        def join(self, timeout=None):
+            self.joined = timeout
+            return None
+
+        def is_alive(self):
+            return self.alive
+
+    def test_a_finished_thread_lets_the_model_go(self):
+        holder, thread = self.FakeHolder(), self.FakeThread(alive=False)
+        self.assertTrue(ws.close_model_when_idle(holder, thread, timeout=1.5))
+        self.assertTrue(holder.closed)
+        self.assertEqual(thread.joined, 1.5)
+
+    def test_a_thread_that_will_not_stop_keeps_the_model(self):
+        holder, thread = self.FakeHolder(), self.FakeThread(alive=True)
+        self.assertFalse(ws.close_model_when_idle(holder, thread, timeout=0.01))
+        self.assertFalse(holder.closed, "freeing the model here aborts the process")
+
+    def test_a_thread_that_raises_on_join_is_treated_as_alive(self):
+        class Angry(self.FakeThread):
+            def join(self, timeout=None):
+                raise RuntimeError("cannot join")
+        holder, thread = self.FakeHolder(), Angry(alive=True)
+        self.assertFalse(ws.close_model_when_idle(holder, thread))
+        self.assertFalse(holder.closed)
+
+    def test_no_thread_at_all_closes_it(self):
+        holder = self.FakeHolder()
+        self.assertTrue(ws.close_model_when_idle(holder, None))
+        self.assertTrue(holder.closed)
 
 
 class TestModuleSurface(unittest.TestCase):
